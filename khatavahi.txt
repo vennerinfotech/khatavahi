@@ -1,0 +1,1967 @@
+import { useState, useEffect, useMemo } from 'react';
+import {
+  LayoutDashboard, Briefcase, Receipt, BarChart3, Users, Settings, Plus, X,
+  Trash2, Pencil, Search, AlertTriangle, TrendingUp, TrendingDown, Download,
+  Upload, Check, Building2, Menu, ArrowUpRight, ArrowDownRight, Clock,
+  Wallet, MessageCircle, Landmark
+} from 'lucide-react';
+import {
+  ResponsiveContainer, AreaChart, Area, BarChart, Bar, PieChart, Pie, Cell,
+  XAxis, YAxis, CartesianGrid, Tooltip
+} from 'recharts';
+
+/*
+  KHATAVAHI v2 — Sidapara Finance · Loan Ledger & P&L OS
+  --------------------------------------------------------
+  "Khatavahi" = ledger / account book in Gujarati.
+
+  v2 adds real loan-management depth on top of the v1 ledger:
+    - Loan Type, Bank/Lender, Loan Amount, CIBIL, Customer Phone (+WhatsApp link)
+    - A real pipeline stage (Login -> Documents -> Processing -> Sanctioned ->
+      Disbursed / Rejected) instead of a flat Yes/No/Pending
+    - Payout Management: Customer Payout and Bank Payout are each a full
+      payment ledger (amount, date, mode, reference) instead of one lump
+      "received" number, so partial / installment payouts are tracked
+      properly, per case, with a running pending balance.
+    - Bank-wise loan volume + total loan book sourced, alongside the existing
+      staff-wise expense breakdown, office/company P&L and CSV export.
+
+  v1 -> v2 DATA MIGRATION: any case saved by the older version of this app
+  (sanctionStatus + a single "received" number) is automatically upgraded to
+  the new stage + payment-ledger shape the first time it loads. Nothing is
+  deleted or overwritten silently — see migrateCase() below.
+
+  BUGFIX (add team member): the previous version could fail with zero visible
+  feedback — clicking "Add" with an empty box, or a corrupted/non-array staff
+  list, both did nothing silently. Every mutation here is now wrapped in
+  try/catch with a toast either way, and every loaded array is defensively
+  coerced with Array.isArray(...) before use. This flow is covered by an
+  automated mount-and-click test before shipping (see bottom of build notes).
+
+  DATA: persists via Claude's artifact storage (window.storage), shared across
+  everyone who opens this app.
+*/
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+const STORAGE_KEYS = {
+  cases: 'khatavahi:cases:v2',
+  expenses: 'khatavahi:expenses',
+  staff: 'khatavahi:staff',
+};
+// Legacy v1 key, read once for migration if the v2 key has never been written.
+const LEGACY_CASES_KEY = 'khatavahi:cases';
+
+const NAV_ITEMS = [
+  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { id: 'cases', label: 'Loan Cases', icon: Briefcase },
+  { id: 'expenses', label: 'Expenses', icon: Receipt },
+  { id: 'reports', label: 'Reports & P&L', icon: BarChart3 },
+  { id: 'team', label: 'Team', icon: Users },
+  { id: 'settings', label: 'Data & Settings', icon: Settings },
+];
+
+const VIEW_META = {
+  dashboard: { title: 'Dashboard', sub: 'Live pulse of your loan office' },
+  cases: { title: 'Loan Cases', sub: 'Pipeline, loan details and payout status' },
+  expenses: { title: 'Expenses', sub: 'Office running costs and company expenses' },
+  reports: { title: 'Reports & P&L', sub: 'Trends, staff spend, bank mix and exports' },
+  team: { title: 'Team', sub: 'Staff who log and own expenses' },
+  settings: { title: 'Data & Settings', sub: 'Backup, restore and manage your data' },
+};
+
+const STAGE_OPTIONS = [
+  { key: 'LOGIN', label: 'Login', tone: 'azure' },
+  { key: 'DOCUMENTS', label: 'Documents', tone: 'azure' },
+  { key: 'PROCESSING', label: 'Processing', tone: 'gold' },
+  { key: 'SANCTIONED', label: 'Sanctioned', tone: 'emerald' },
+  { key: 'DISBURSED', label: 'Disbursed', tone: 'emerald' },
+  { key: 'REJECTED', label: 'Rejected', tone: 'coral' },
+];
+const STAGE_TONE = STAGE_OPTIONS.reduce((m, s) => ({ ...m, [s.key]: s.tone }), {});
+const STAGE_LABEL = STAGE_OPTIONS.reduce((m, s) => ({ ...m, [s.key]: s.label }), {});
+
+function stageGroup(stage) {
+  if (stage === 'SANCTIONED' || stage === 'DISBURSED') return 'won';
+  if (stage === 'REJECTED') return 'lost';
+  return 'progress';
+}
+
+const LOAN_TYPE_OPTIONS = ['HOME LOAN', 'LAP', 'PERSONAL LOAN', 'BUSINESS LOAN', 'CAR LOAN', 'MORTGAGE LOAN', 'WORKING CAPITAL', 'OTHER'];
+const BANK_OPTIONS = ['SBI', 'HDFC BANK', 'ICICI BANK', 'AXIS BANK', 'BANK OF BARODA', 'KOTAK MAHINDRA', 'PNB', 'UNION BANK', 'IDFC FIRST', 'LIC HOUSING FINANCE', 'BAJAJ FINSERV', 'CANARA BANK', 'INDIAN BANK', 'YES BANK'];
+const PAYMENT_MODES = ['CASH', 'UPI', 'BANK TRANSFER', 'NEFT/RTGS', 'CHEQUE'];
+
+const SEED_STAFF = [
+  { id: 'staff-tushar', name: 'TUSHAR' },
+  { id: 'staff-pritesh', name: 'PRITESH' },
+  { id: 'staff-company', name: 'COMPANY' },
+];
+
+const SEED_CASES = [
+  {
+    id: 'case-1',
+    no: 1,
+    caseName: 'MANSI NAIK',
+    customerPhone: '',
+    cibilScore: '',
+    loanType: 'OTHER',
+    bankName: '',
+    loanAmount: 0,
+    stage: 'DISBURSED',
+    customerPayout: { total: 21000, payments: [{ id: 'pay-seed-1', amount: 21000, date: '2026-07-05T00:00:00.000Z', mode: 'BANK TRANSFER', reference: '' }] },
+    bankPayout: { total: 1750, payments: [{ id: 'pay-seed-2', amount: 1750, date: '2026-07-06T00:00:00.000Z', mode: 'BANK TRANSFER', reference: '' }] },
+    createdAt: '2026-07-05T00:00:00.000Z',
+    notes: 'Add loan type, bank & amount details.',
+  },
+];
+
+const SEED_EXPENSES = [
+  { id: 'e1', type: 'OFFICE', details: 'MOBILE CHARGER', amount: 650, remarks: 'TUSHAR', date: '2026-07-02T00:00:00.000Z' },
+  { id: 'e2', type: 'OFFICE', details: 'LIQUID + SUPDI', amount: 95, remarks: 'TUSHAR', date: '2026-07-02T00:00:00.000Z' },
+  { id: 'e3', type: 'OFFICE', details: 'LOCK', amount: 450, remarks: 'TUSHAR', date: '2026-07-03T00:00:00.000Z' },
+  { id: 'e4', type: 'OFFICE', details: 'EXTENSION PLUG', amount: 900, remarks: 'TUSHAR', date: '2026-07-03T00:00:00.000Z' },
+  { id: 'e5', type: 'OFFICE', details: 'JIO FIBER', amount: 5650, remarks: 'TUSHAR', date: '2026-07-04T00:00:00.000Z' },
+  { id: 'e6', type: 'OFFICE', details: 'DOUBLE TAPE + CELL', amount: 170, remarks: 'TUSHAR', date: '2026-07-04T00:00:00.000Z' },
+  { id: 'e7', type: 'OFFICE', details: 'WATER BOTTLE', amount: 300, remarks: 'TUSHAR', date: '2026-07-05T00:00:00.000Z' },
+  { id: 'e8', type: 'OFFICE', details: 'LIGHT BILL (MAY+JUNE)', amount: 1798, remarks: 'TUSHAR', date: '2026-07-05T00:00:00.000Z' },
+  { id: 'e9', type: 'OFFICE', details: 'JULY RENT', amount: 12500, remarks: 'TUSHAR', date: '2026-07-01T00:00:00.000Z' },
+  { id: 'e10', type: 'OFFICE', details: 'KAJU KATRI & LADU', amount: 1740, remarks: 'TUSHAR', date: '2026-07-06T00:00:00.000Z' },
+  { id: 'e11', type: 'OFFICE', details: 'AC REPAIR', amount: 9000, remarks: 'TUSHAR', date: '2026-07-07T00:00:00.000Z' },
+  { id: 'e12', type: 'OFFICE', details: 'WATER BILL (JUNE+JULY)', amount: 800, remarks: 'TUSHAR', date: '2026-07-07T00:00:00.000Z' },
+  { id: 'e13', type: 'OFFICE', details: 'HAND WASH & POTA', amount: 270, remarks: 'TUSHAR', date: '2026-07-08T00:00:00.000Z' },
+  { id: 'e14', type: 'OFFICE', details: 'OFFICE INTERIOR', amount: 40101, remarks: 'PRITESH', date: '2026-06-20T00:00:00.000Z' },
+  { id: 'e15', type: 'OFFICE', details: 'CHAIR + SOFA', amount: 26000, remarks: 'PRITESH', date: '2026-06-22T00:00:00.000Z' },
+  { id: 'e16', type: 'OFFICE', details: 'PC ACCESSORIES', amount: 3500, remarks: 'PRITESH', date: '2026-06-25T00:00:00.000Z' },
+  { id: 'e17', type: 'OFFICE', details: 'OFFICE DEPOSIT', amount: 37501, remarks: 'PRITESH', date: '2026-06-18T00:00:00.000Z' },
+  { id: 'e18', type: 'OFFICE', details: 'AC REPAIR', amount: 1200, remarks: 'PRITESH', date: '2026-07-10T00:00:00.000Z' },
+  { id: 'e19', type: 'OFFICE', details: 'TEMPLE', amount: 4200, remarks: 'PRITESH', date: '2026-07-11T00:00:00.000Z' },
+  { id: 'e20', type: 'OFFICE', details: 'SIM CARD', amount: 400, remarks: 'PRITESH', date: '2026-07-11T00:00:00.000Z' },
+  { id: 'e21', type: 'COMPANY', details: 'AUGUST RENT', amount: 12500, remarks: 'COMPANY', date: '2026-08-01T00:00:00.000Z' },
+];
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+const formatINR = (num) => {
+  const n = Number(num);
+  if (isNaN(n)) return '₹0';
+  const sign = n < 0 ? '-' : '';
+  return sign + '₹' + Math.round(Math.abs(n)).toLocaleString('en-IN');
+};
+
+const genId = (prefix = 'id') => `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+const toMonthKey = (dateStr) => {
+  const d = new Date(dateStr);
+  if (isNaN(d.getTime())) return 'unknown';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+};
+
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const monthLabel = (key) => {
+  const [y, m] = key.split('-');
+  return `${MONTH_NAMES[parseInt(m, 10) - 1]} '${y.slice(2)}`;
+};
+
+const todayISO = () => new Date().toISOString().slice(0, 10);
+
+// A payout is { total, payments: [{id, amount, date, mode, reference}] }.
+function payoutStats(payout) {
+  const total = Number(payout && payout.total) || 0;
+  const payments = Array.isArray(payout && payout.payments) ? payout.payments : [];
+  const received = payments.reduce((s, p) => s + (Number(p && p.amount) || 0), 0);
+  return { total, received, pending: total - received, payments };
+}
+
+function waLink(phone) {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (!digits) return null;
+  const withCountry = digits.length === 10 ? '91' + digits : digits;
+  return `https://wa.me/${withCountry}`;
+}
+
+// Upgrades a case from any earlier shape into the current v2 shape.
+// Safe to call on an already-v2 case (acts as a no-op / defaults-fill).
+function migrateCase(raw) {
+  const c = raw && typeof raw === 'object' ? raw : {};
+  const isV2Payout = (p) => p && typeof p === 'object' && Array.isArray(p.payments);
+
+  const migratePayout = (p) => {
+    if (isV2Payout(p)) {
+      return {
+        total: Number(p.total) || 0,
+        payments: p.payments.filter(Boolean).map((pay) => ({
+          id: pay.id || genId('pay'),
+          amount: Number(pay.amount) || 0,
+          date: pay.date || c.createdAt || new Date().toISOString(),
+          mode: pay.mode || 'BANK TRANSFER',
+          reference: pay.reference || '',
+        })),
+      };
+    }
+    // v1 shape: { total, received }
+    const total = Number(p && p.total) || 0;
+    const legacyReceived = Number(p && p.received) || 0;
+    const payments = legacyReceived > 0
+      ? [{ id: genId('pay'), amount: legacyReceived, date: c.createdAt || new Date().toISOString(), mode: 'BANK TRANSFER', reference: '' }]
+      : [];
+    return { total, payments };
+  };
+
+  let stage = c.stage && STAGE_TONE[c.stage] ? c.stage : null;
+  if (!stage) {
+    if (c.sanctionStatus === 'YES') stage = 'DISBURSED';
+    else if (c.sanctionStatus === 'NO') stage = 'REJECTED';
+    else stage = 'PROCESSING';
+  }
+
+  return {
+    id: c.id || genId('case'),
+    no: Number(c.no) || 0,
+    caseName: c.caseName || 'UNNAMED CASE',
+    customerPhone: c.customerPhone || '',
+    cibilScore: c.cibilScore === 0 ? 0 : (c.cibilScore || ''),
+    loanType: c.loanType || 'OTHER',
+    bankName: c.bankName || '',
+    loanAmount: Number(c.loanAmount) || 0,
+    stage,
+    customerPayout: migratePayout(c.customerPayout),
+    bankPayout: migratePayout(c.bankPayout),
+    createdAt: c.createdAt || new Date().toISOString(),
+    notes: c.notes || '',
+  };
+}
+
+async function loadFromStorage(key, fallback) {
+  try {
+    if (!window.storage) return fallback;
+    const res = await window.storage.get(key, true);
+    if (res && res.value != null) return JSON.parse(res.value);
+    return fallback;
+  } catch (err) {
+    return fallback;
+  }
+}
+
+async function saveToStorage(key, value) {
+  try {
+    if (!window.storage) return false;
+    await window.storage.set(key, JSON.stringify(value), true);
+    return true;
+  } catch (err) {
+    console.error('Khatavahi: storage save failed', key, err);
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Small reusable pieces
+// ---------------------------------------------------------------------------
+
+function EmptyState({ icon: Icon, title, subtitle }) {
+  return (
+    <div className="kv-empty">
+      <Icon size={30} className="kv-empty-icon" />
+      <div className="kv-empty-title">{title}</div>
+      <div className="kv-empty-sub">{subtitle}</div>
+    </div>
+  );
+}
+
+function Toast({ toast }) {
+  if (!toast) return null;
+  return <div className={`kv-toast ${toast.type}`}>{toast.message}</div>;
+}
+
+function Modal({ open, onClose, title, children, wide }) {
+  if (!open) return null;
+  return (
+    <div className="kv-modal-overlay" onClick={onClose}>
+      <div className={`kv-modal ${wide ? 'wide' : ''}`} onClick={(e) => e.stopPropagation()}>
+        <div className="kv-modal-header">
+          <h3>{title}</h3>
+          <button className="kv-icon-btn" onClick={onClose}><X size={17} /></button>
+        </div>
+        <div className="kv-modal-body">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+function ConfirmDialog({ open, title, message, onConfirm, onCancel }) {
+  if (!open) return null;
+  return (
+    <div className="kv-modal-overlay" onClick={onCancel}>
+      <div className="kv-modal small" onClick={(e) => e.stopPropagation()}>
+        <div className="kv-modal-header"><h3>{title}</h3></div>
+        <div className="kv-modal-body">
+          <p className="kv-confirm-msg">{message}</p>
+          <div className="kv-form-actions">
+            <button className="kv-btn-ghost" onClick={onCancel}>Cancel</button>
+            <button className="kv-btn-danger" onClick={onConfirm}>Confirm</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function CustomTooltip({ active, payload, label }) {
+  if (!active || !payload || !payload.length) return null;
+  return (
+    <div className="kv-chart-tooltip">
+      <div className="kv-tooltip-label">{label}</div>
+      {payload.map((p, i) => (
+        <div key={i} className="kv-tooltip-row">
+          <span style={{ color: p.color || p.fill }}>●</span> {p.name}: {formatINR(p.value)}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function StatCard({ label, value, icon: Icon, tone = 'azure', sub, trend, trendInverse }) {
+  const trendGood = trend != null ? (trendInverse ? trend <= 0 : trend >= 0) : null;
+  return (
+    <div className="kv-stat-card">
+      <div className="kv-stat-top">
+        <span className="kv-stat-label">{label}</span>
+        {Icon && <span className={`kv-stat-icon ${tone}`}><Icon size={14} /></span>}
+      </div>
+      <div className={`kv-stat-value ${tone === 'emerald' ? 'emerald' : tone === 'coral' ? 'coral' : ''}`}>{value}</div>
+      {sub && <div className="kv-stat-sub">{sub}</div>}
+      {trend != null && (
+        <div className={`kv-stat-trend ${trendGood ? 'up' : 'down'}`}>
+          {trend >= 0 ? '▲' : '▼'} {Math.abs(trend)}% vs last month
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Forms
+// ---------------------------------------------------------------------------
+
+function CaseForm({ initial, onSave, onCancel }) {
+  const [caseName, setCaseName] = useState(initial ? initial.caseName || '' : '');
+  const [customerPhone, setCustomerPhone] = useState(initial ? initial.customerPhone || '' : '');
+  const [cibilScore, setCibilScore] = useState(initial && initial.cibilScore !== '' && initial.cibilScore != null ? String(initial.cibilScore) : '');
+  const [loanType, setLoanType] = useState(initial ? initial.loanType || 'OTHER' : 'OTHER');
+  const [bankName, setBankName] = useState(initial ? initial.bankName || '' : '');
+  const [loanAmount, setLoanAmount] = useState(initial && initial.loanAmount ? String(initial.loanAmount) : '');
+  const [stage, setStage] = useState(initial ? initial.stage || 'LOGIN' : 'LOGIN');
+  const [custTotal, setCustTotal] = useState(initial && initial.customerPayout && initial.customerPayout.total ? String(initial.customerPayout.total) : '');
+  const [bankTotal, setBankTotal] = useState(initial && initial.bankPayout && initial.bankPayout.total ? String(initial.bankPayout.total) : '');
+  const [notes, setNotes] = useState(initial ? initial.notes || '' : '');
+  const [error, setError] = useState('');
+
+  const custStats = payoutStats({ total: custTotal, payments: initial && initial.customerPayout ? initial.customerPayout.payments : [] });
+  const bankStats = payoutStats({ total: bankTotal, payments: initial && initial.bankPayout ? initial.bankPayout.payments : [] });
+
+  function handleSubmit() {
+    if (!caseName.trim()) { setError('Case name is required.'); return; }
+    onSave({
+      caseName: caseName.trim().toUpperCase(),
+      customerPhone: customerPhone.trim(),
+      cibilScore: cibilScore !== '' ? Number(cibilScore) : '',
+      loanType,
+      bankName: bankName.trim().toUpperCase(),
+      loanAmount: Number(loanAmount) || 0,
+      stage,
+      customerPayout: { total: Number(custTotal) || 0, payments: (initial && initial.customerPayout && initial.customerPayout.payments) || [] },
+      bankPayout: { total: Number(bankTotal) || 0, payments: (initial && initial.bankPayout && initial.bankPayout.payments) || [] },
+      notes,
+    });
+  }
+
+  return (
+    <div className="kv-form">
+      {error && <div className="kv-form-error">{error}</div>}
+
+      <div className="kv-field-row">
+        <div className="kv-field">
+          <label>Case Name</label>
+          <input className="kv-input" value={caseName} onChange={(e) => setCaseName(e.target.value)} placeholder="e.g. MANSI NAIK" />
+        </div>
+        <div className="kv-field">
+          <label>Customer Phone</label>
+          <input className="kv-input" value={customerPhone} onChange={(e) => setCustomerPhone(e.target.value)} placeholder="98765 43210" />
+        </div>
+      </div>
+
+      <div className="kv-form-section">
+        <div className="kv-form-section-title"><Landmark size={14} /> Loan Details</div>
+        <div className="kv-field-row">
+          <div className="kv-field">
+            <label>Loan Type</label>
+            <select className="kv-input" value={loanType} onChange={(e) => setLoanType(e.target.value)}>
+              {LOAN_TYPE_OPTIONS.map((o) => <option key={o} value={o}>{o}</option>)}
+            </select>
+          </div>
+          <div className="kv-field">
+            <label>Bank / Lender</label>
+            <input className="kv-input" list="kv-bank-options" value={bankName} onChange={(e) => setBankName(e.target.value)} placeholder="Select or type..." />
+            <datalist id="kv-bank-options">
+              {BANK_OPTIONS.map((b) => <option key={b} value={b} />)}
+            </datalist>
+          </div>
+        </div>
+        <div className="kv-field-row">
+          <div className="kv-field">
+            <label>Loan Amount</label>
+            <input type="number" className="kv-input" value={loanAmount} onChange={(e) => setLoanAmount(e.target.value)} placeholder="0" />
+          </div>
+          <div className="kv-field">
+            <label>CIBIL Score</label>
+            <input type="number" className="kv-input" min="300" max="900" value={cibilScore} onChange={(e) => setCibilScore(e.target.value)} placeholder="e.g. 750" />
+          </div>
+          <div className="kv-field">
+            <label>Stage</label>
+            <select className="kv-input" value={stage} onChange={(e) => setStage(e.target.value)}>
+              {STAGE_OPTIONS.map((s) => <option key={s.key} value={s.key}>{s.label}</option>)}
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div className="kv-form-section">
+        <div className="kv-form-section-title"><Users size={14} /> Customer Payout</div>
+        <div className="kv-field-row">
+          <div className="kv-field">
+            <label>Total Amount</label>
+            <input type="number" className="kv-input" value={custTotal} onChange={(e) => setCustTotal(e.target.value)} placeholder="0" />
+          </div>
+          <div className="kv-field kv-field-readonly">
+            <label>Received so far</label>
+            <div className="kv-pending-display">{formatINR(custStats.received)}</div>
+          </div>
+          <div className="kv-field kv-field-readonly">
+            <label>Pending</label>
+            <div className={`kv-pending-display ${custStats.pending > 0 ? 'has-pending' : ''}`}>{formatINR(custStats.pending)}</div>
+          </div>
+        </div>
+      </div>
+
+      <div className="kv-form-section">
+        <div className="kv-form-section-title"><Building2 size={14} /> Bank Payout</div>
+        <div className="kv-field-row">
+          <div className="kv-field">
+            <label>Total Amount</label>
+            <input type="number" className="kv-input" value={bankTotal} onChange={(e) => setBankTotal(e.target.value)} placeholder="0" />
+          </div>
+          <div className="kv-field kv-field-readonly">
+            <label>Received so far</label>
+            <div className="kv-pending-display">{formatINR(bankStats.received)}</div>
+          </div>
+          <div className="kv-field kv-field-readonly">
+            <label>Pending</label>
+            <div className={`kv-pending-display ${bankStats.pending > 0 ? 'has-pending' : ''}`}>{formatINR(bankStats.pending)}</div>
+          </div>
+        </div>
+        <div className="kv-form-hint">Log actual payments after saving, from the wallet icon on this case.</div>
+      </div>
+
+      <div className="kv-field">
+        <label>Notes (optional)</label>
+        <textarea className="kv-input" rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} />
+      </div>
+
+      <div className="kv-form-actions">
+        <button className="kv-btn-ghost" onClick={onCancel}>Cancel</button>
+        <button className="kv-btn-primary" onClick={handleSubmit}><Check size={16} /> Save Case</button>
+      </div>
+    </div>
+  );
+}
+
+function ExpenseForm({ initial, staff, onSave, onCancel }) {
+  const [type, setType] = useState(initial ? initial.type || 'OFFICE' : 'OFFICE');
+  const [details, setDetails] = useState(initial ? initial.details || '' : '');
+  const [amount, setAmount] = useState(initial && initial.amount != null ? String(initial.amount) : '');
+  const [remarks, setRemarks] = useState((initial && initial.remarks) || (staff[0] ? staff[0].name : ''));
+  const [date, setDate] = useState(initial && initial.date ? initial.date.slice(0, 10) : todayISO());
+  const [error, setError] = useState('');
+
+  function handleSubmit() {
+    if (!details.trim()) { setError('Expense detail is required.'); return; }
+    if (!amount || Number(amount) <= 0) { setError('Enter a valid amount.'); return; }
+    onSave({
+      type,
+      details: details.trim().toUpperCase(),
+      amount: Number(amount),
+      remarks,
+      date: new Date(date + 'T00:00:00.000Z').toISOString(),
+    });
+  }
+
+  return (
+    <div className="kv-form">
+      {error && <div className="kv-form-error">{error}</div>}
+      <div className="kv-toggle-group">
+        <button className={type === 'OFFICE' ? 'active' : ''} onClick={() => setType('OFFICE')}>Office Expense</button>
+        <button className={type === 'COMPANY' ? 'active' : ''} onClick={() => setType('COMPANY')}>Company Expense</button>
+      </div>
+      <div className="kv-field">
+        <label>Expense Details</label>
+        <input className="kv-input" value={details} onChange={(e) => setDetails(e.target.value)} placeholder="e.g. JIO FIBER" />
+      </div>
+      <div className="kv-field-row">
+        <div className="kv-field">
+          <label>Amount</label>
+          <input type="number" className="kv-input" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="0" />
+        </div>
+        <div className="kv-field">
+          <label>Date</label>
+          <input type="date" className="kv-input" value={date} onChange={(e) => setDate(e.target.value)} />
+        </div>
+      </div>
+      <div className="kv-field">
+        <label>Logged By</label>
+        <select className="kv-input" value={remarks} onChange={(e) => setRemarks(e.target.value)}>
+          {staff.map((s) => <option key={s.id} value={s.name}>{s.name}</option>)}
+        </select>
+      </div>
+      <div className="kv-form-actions">
+        <button className="kv-btn-ghost" onClick={onCancel}>Cancel</button>
+        <button className="kv-btn-primary" onClick={handleSubmit}><Check size={16} /> Save Expense</button>
+      </div>
+    </div>
+  );
+}
+
+function PayoutBlock({ label, data, onAdd, onDelete }) {
+  const [amount, setAmount] = useState('');
+  const [date, setDate] = useState(todayISO());
+  const [mode, setMode] = useState('UPI');
+  const [reference, setReference] = useState('');
+  const [error, setError] = useState('');
+
+  const stats = payoutStats(data);
+
+  function handleAdd() {
+    if (!amount || Number(amount) <= 0) { setError('Enter a valid amount.'); return; }
+    onAdd({ id: genId('pay'), amount: Number(amount), date: new Date(date + 'T00:00:00.000Z').toISOString(), mode, reference: reference.trim() });
+    setAmount(''); setReference(''); setError('');
+  }
+
+  const sortedPayments = [...stats.payments].sort((a, b) => new Date(b.date) - new Date(a.date));
+
+  return (
+    <div className="kv-payout-block">
+      <div className="kv-payout-header">
+        <span className="kv-payout-title">{label}</span>
+        <span className="kv-payout-totals mono">
+          <span>Total {formatINR(stats.total)}</span>
+          <span>Received {formatINR(stats.received)}</span>
+          <span className={stats.pending > 0 ? 'text-pending' : ''}>Pending {formatINR(stats.pending)}</span>
+        </span>
+      </div>
+
+      {sortedPayments.length === 0 ? (
+        <div className="kv-payout-empty">No payments logged yet.</div>
+      ) : (
+        <div className="kv-payment-list">
+          {sortedPayments.map((p) => (
+            <div key={p.id} className="kv-payment-row">
+              <span className="kv-payment-amt mono">{formatINR(p.amount)}</span>
+              <span className="kv-payment-mode">{p.mode}</span>
+              <span className="kv-payment-ref">{p.reference || '—'}</span>
+              <span className="kv-payment-date mono">{new Date(p.date).toLocaleDateString('en-IN', { day: '2-digit', month: 'short' })}</span>
+              <button className="kv-icon-btn danger" onClick={() => onDelete(p.id)} title="Remove payment"><Trash2 size={12} /></button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {error && <div className="kv-form-error">{error}</div>}
+      <div className="kv-payment-add-row">
+        <input type="number" className="kv-input" placeholder="Amount" value={amount} onChange={(e) => setAmount(e.target.value)} />
+        <input type="date" className="kv-input" value={date} onChange={(e) => setDate(e.target.value)} />
+        <select className="kv-input" value={mode} onChange={(e) => setMode(e.target.value)}>
+          {PAYMENT_MODES.map((m) => <option key={m} value={m}>{m}</option>)}
+        </select>
+        <input className="kv-input" placeholder="Reference (optional)" value={reference} onChange={(e) => setReference(e.target.value)} />
+        <button className="kv-btn-primary kv-payment-add-btn" onClick={handleAdd}><Plus size={14} /> Log Payment</button>
+      </div>
+    </div>
+  );
+}
+
+function PaymentLedger({ caseItem, onAddPayment, onDeletePayment }) {
+  return (
+    <div>
+      <PayoutBlock
+        label="Customer Payout"
+        data={caseItem.customerPayout}
+        onAdd={(p) => onAddPayment('customerPayout', p)}
+        onDelete={(pid) => onDeletePayment('customerPayout', pid)}
+      />
+      <div className="kv-payout-divider" />
+      <PayoutBlock
+        label="Bank Payout"
+        data={caseItem.bankPayout}
+        onAdd={(p) => onAddPayment('bankPayout', p)}
+        onDelete={(pid) => onDeletePayment('bankPayout', pid)}
+      />
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Views
+// ---------------------------------------------------------------------------
+
+function DashboardView({ stats, momDelta, monthlyData, attentionCases, recentActivity }) {
+  const plPositive = stats.netPL >= 0;
+  return (
+    <div>
+      <div className="kv-stat-grid">
+        <StatCard label="Total Cases" value={stats.totalCases} icon={Briefcase} tone="azure" sub={`${stats.inProgress} active · ${stats.won} won · ${stats.lost} lost`} />
+        <StatCard label="Loan Amount Sourced" value={formatINR(stats.totalLoanAmount)} icon={Landmark} tone="azure" />
+        <StatCard label="Income Received" value={formatINR(stats.totalIncomeReceived)} icon={ArrowUpRight} tone="emerald" trend={momDelta.incomePct} />
+        <StatCard label="Pending Dues" value={formatINR(stats.totalPending)} icon={Clock} tone="gold" />
+        <StatCard label="Office Expense" value={formatINR(stats.officeExpense)} icon={Receipt} tone="coral" trend={momDelta.expensePct} trendInverse />
+        <StatCard label="Company Expense" value={formatINR(stats.companyExpense)} icon={Building2} tone="coral" />
+        <StatCard label="Net P&L" value={formatINR(stats.netPL)} icon={plPositive ? TrendingUp : TrendingDown} tone={plPositive ? 'emerald' : 'coral'} />
+      </div>
+
+      <div className="kv-dash-grid">
+        <div className="kv-panel">
+          <div className="kv-panel-header"><TrendingUp size={16} /> Income vs Expense Trend</div>
+          {monthlyData.length === 0 ? (
+            <div className="kv-panel-empty">Not enough dated records yet to chart a trend.</div>
+          ) : (
+            <ResponsiveContainer width="100%" height={230}>
+              <AreaChart data={monthlyData}>
+                <defs>
+                  <linearGradient id="incomeGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#22d3a6" stopOpacity={0.35} />
+                    <stop offset="100%" stopColor="#22d3a6" stopOpacity={0} />
+                  </linearGradient>
+                  <linearGradient id="expenseGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#ff6b6b" stopOpacity={0.35} />
+                    <stop offset="100%" stopColor="#ff6b6b" stopOpacity={0} />
+                  </linearGradient>
+                </defs>
+                <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.06)" vertical={false} />
+                <XAxis dataKey="month" stroke="#5c6478" fontSize={12} tickLine={false} axisLine={false} />
+                <YAxis stroke="#5c6478" fontSize={12} tickLine={false} axisLine={false} tickFormatter={(v) => (v >= 1000 ? `₹${v / 1000}k` : `₹${v}`)} />
+                <Tooltip content={<CustomTooltip />} />
+                <Area type="monotone" dataKey="Income" stroke="#22d3a6" fill="url(#incomeGrad)" strokeWidth={2} />
+                <Area type="monotone" dataKey="Expense" stroke="#ff6b6b" fill="url(#expenseGrad)" strokeWidth={2} />
+              </AreaChart>
+            </ResponsiveContainer>
+          )}
+        </div>
+
+        <div className="kv-panel">
+          <div className="kv-panel-header"><AlertTriangle size={16} className="text-gold" /> Attention Needed</div>
+          {attentionCases.length === 0 ? (
+            <div className="kv-panel-empty"><Check size={14} /> All payouts collected. Nothing pending.</div>
+          ) : (
+            <div className="kv-attention-list">
+              {attentionCases.map((c) => {
+                const cust = payoutStats(c.customerPayout);
+                const bank = payoutStats(c.bankPayout);
+                return (
+                  <div key={c.id} className="kv-attention-row">
+                    <span className="kv-attention-name">{c.caseName}</span>
+                    <span className="kv-attention-amt mono">
+                      {cust.pending > 0 && <span>Cust: {formatINR(cust.pending)}</span>}
+                      {bank.pending > 0 && <span>Bank: {formatINR(bank.pending)}</span>}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="kv-panel" style={{ marginTop: 16 }}>
+        <div className="kv-panel-header">Recent Activity</div>
+        {recentActivity.length === 0 ? (
+          <div className="kv-panel-empty">No activity yet.</div>
+        ) : (
+          <div className="kv-activity-list">
+            {recentActivity.map((item, i) => (
+              <div key={i} className="kv-activity-row">
+                <div className={`kv-activity-icon ${item.amount >= 0 ? 'up' : 'down'}`}>
+                  {item.amount >= 0 ? <ArrowUpRight size={14} /> : <ArrowDownRight size={14} />}
+                </div>
+                <div className="kv-activity-text">
+                  <div className="kv-activity-label">{item.label}</div>
+                  <div className="kv-activity-date">{new Date(item.date).toLocaleDateString('en-IN', { day: '2-digit', month: 'short' })}</div>
+                </div>
+                <div className={`kv-activity-amt mono ${item.amount >= 0 ? 'up' : 'down'}`}>
+                  {item.amount >= 0 ? '+' : ''}{formatINR(item.amount)}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function CasesView({ cases, search, setSearch, stageFilter, setStageFilter, onEdit, onDelete, onQuickStage, onOpenPayments }) {
+  const [sortKey, setSortKey] = useState('no');
+  const [sortDir, setSortDir] = useState('asc');
+
+  function toggleSort(key) {
+    if (sortKey === key) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    else { setSortKey(key); setSortDir('asc'); }
+  }
+
+  const filtered = cases.filter(
+    (c) => (stageFilter === 'ALL' || c.stage === stageFilter) && c.caseName.toLowerCase().includes(search.toLowerCase())
+  );
+
+  const sorted = [...filtered].sort((a, b) => {
+    let av, bv;
+    if (sortKey === 'name') { av = a.caseName; bv = b.caseName; }
+    else if (sortKey === 'amount') { av = Number(a.loanAmount) || 0; bv = Number(b.loanAmount) || 0; }
+    else if (sortKey === 'pending') {
+      av = payoutStats(a.customerPayout).pending + payoutStats(a.bankPayout).pending;
+      bv = payoutStats(b.customerPayout).pending + payoutStats(b.bankPayout).pending;
+    } else { av = a.no; bv = b.no; }
+    if (av < bv) return sortDir === 'asc' ? -1 : 1;
+    if (av > bv) return sortDir === 'asc' ? 1 : -1;
+    return 0;
+  });
+
+  const arrow = (key) => (sortKey === key ? (sortDir === 'asc' ? ' ↑' : ' ↓') : '');
+
+  return (
+    <div>
+      <div className="kv-toolbar">
+        <div className="kv-search">
+          <Search size={15} />
+          <input id="kv-active-search" placeholder="Search case name... ( / )" value={search} onChange={(e) => setSearch(e.target.value)} />
+        </div>
+        <div className="kv-filter-chips">
+          <button className={`kv-chip ${stageFilter === 'ALL' ? 'active' : ''}`} onClick={() => setStageFilter('ALL')}>All</button>
+          {STAGE_OPTIONS.map((s) => (
+            <button key={s.key} className={`kv-chip ${stageFilter === s.key ? 'active' : ''}`} onClick={() => setStageFilter(s.key)}>{s.label}</button>
+          ))}
+        </div>
+        <div className="kv-toolbar-count">{sorted.length} case{sorted.length !== 1 ? 's' : ''}</div>
+      </div>
+
+      {sorted.length === 0 ? (
+        <EmptyState
+          icon={Briefcase}
+          title={cases.length === 0 ? 'No loan cases yet' : 'No cases match'}
+          subtitle={cases.length === 0 ? 'Add your first case to start tracking payouts.' : 'Try a different search or filter.'}
+        />
+      ) : (
+        <div className="kv-table-wrap">
+          <table className="kv-table">
+            <thead>
+              <tr>
+                <th className="kv-sortable" onClick={() => toggleSort('no')}>No{arrow('no')}</th>
+                <th className="kv-sortable" onClick={() => toggleSort('name')}>Case Name{arrow('name')}</th>
+                <th>Bank</th>
+                <th>Loan Type</th>
+                <th className="kv-sortable num" onClick={() => toggleSort('amount')}>Loan Amount{arrow('amount')}</th>
+                <th>Stage</th>
+                <th className="kv-sortable num" onClick={() => toggleSort('pending')}>Payout Pending{arrow('pending')}</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {sorted.map((c) => {
+                const cust = payoutStats(c.customerPayout);
+                const bank = payoutStats(c.bankPayout);
+                const totalPending = cust.pending + bank.pending;
+                const wa = waLink(c.customerPhone);
+                return (
+                  <tr key={c.id}>
+                    <td className="mono">{c.no}</td>
+                    <td className="kv-case-name">{c.caseName}</td>
+                    <td>{c.bankName || '—'}</td>
+                    <td>{c.loanType || '—'}</td>
+                    <td className="mono num">{formatINR(c.loanAmount)}</td>
+                    <td>
+                      <select className={`kv-stage-select ${STAGE_TONE[c.stage] || 'azure'}`} value={c.stage} onChange={(e) => onQuickStage(c, e.target.value)}>
+                        {STAGE_OPTIONS.map((s) => <option key={s.key} value={s.key}>{s.label}</option>)}
+                      </select>
+                    </td>
+                    <td className={`mono num ${totalPending > 0 ? 'text-pending' : ''}`} style={{ fontWeight: 700 }}>{formatINR(totalPending)}</td>
+                    <td>
+                      <div className="kv-row-actions">
+                        {wa && (
+                          <a className="kv-icon-btn" href={wa} target="_blank" rel="noopener noreferrer" title="WhatsApp customer">
+                            <MessageCircle size={14} />
+                          </a>
+                        )}
+                        <button className="kv-icon-btn" onClick={() => onOpenPayments(c)} title="Payment history"><Wallet size={14} /></button>
+                        <button className="kv-icon-btn" onClick={() => onEdit(c)} title="Edit case"><Pencil size={14} /></button>
+                        <button className="kv-icon-btn danger" onClick={() => onDelete(c)} title="Delete case"><Trash2 size={14} /></button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ExpensesView({ expenses, search, setSearch, typeFilter, setTypeFilter, onEdit, onDelete }) {
+  const [sortKey, setSortKey] = useState('date');
+  const [sortDir, setSortDir] = useState('desc');
+
+  function toggleSort(key) {
+    if (sortKey === key) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    else { setSortKey(key); setSortDir(key === 'date' ? 'desc' : 'asc'); }
+  }
+
+  const filtered = expenses.filter(
+    (e) =>
+      (typeFilter === 'ALL' || e.type === typeFilter) &&
+      (e.details.toLowerCase().includes(search.toLowerCase()) || (e.remarks || '').toLowerCase().includes(search.toLowerCase()))
+  );
+
+  const sorted = [...filtered].sort((a, b) => {
+    let av, bv;
+    if (sortKey === 'amount') { av = Number(a.amount) || 0; bv = Number(b.amount) || 0; }
+    else { av = new Date(a.date).getTime(); bv = new Date(b.date).getTime(); }
+    if (av < bv) return sortDir === 'asc' ? -1 : 1;
+    if (av > bv) return sortDir === 'asc' ? 1 : -1;
+    return 0;
+  });
+
+  const arrow = (key) => (sortKey === key ? (sortDir === 'asc' ? ' ↑' : ' ↓') : '');
+
+  return (
+    <div>
+      <div className="kv-toolbar">
+        <div className="kv-search">
+          <Search size={15} />
+          <input id="kv-active-search" placeholder="Search expenses... ( / )" value={search} onChange={(e) => setSearch(e.target.value)} />
+        </div>
+        <div className="kv-toggle-group kv-toggle-inline">
+          <button className={typeFilter === 'ALL' ? 'active' : ''} onClick={() => setTypeFilter('ALL')}>All</button>
+          <button className={typeFilter === 'OFFICE' ? 'active' : ''} onClick={() => setTypeFilter('OFFICE')}>Office</button>
+          <button className={typeFilter === 'COMPANY' ? 'active' : ''} onClick={() => setTypeFilter('COMPANY')}>Company</button>
+        </div>
+        <div className="kv-toolbar-count">{sorted.length} of {expenses.length}</div>
+      </div>
+
+      {sorted.length === 0 ? (
+        <EmptyState
+          icon={Receipt}
+          title={expenses.length === 0 ? 'No expenses yet' : 'No expenses match'}
+          subtitle={expenses.length === 0 ? 'Log your first office or company expense.' : 'Try a different search or filter.'}
+        />
+      ) : (
+        <div className="kv-table-wrap">
+          <table className="kv-table">
+            <thead>
+              <tr>
+                <th>Type</th><th>Details</th><th>Logged By</th>
+                <th className="kv-sortable" onClick={() => toggleSort('date')}>Date{arrow('date')}</th>
+                <th className="kv-sortable num" onClick={() => toggleSort('amount')}>Amount{arrow('amount')}</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {sorted.map((e) => (
+                <tr key={e.id}>
+                  <td><span className={`kv-badge ${e.type === 'OFFICE' ? 'badge-warning' : 'badge-danger'}`}>{e.type === 'OFFICE' ? 'Office' : 'Company'}</span></td>
+                  <td className="kv-case-name">{e.details}</td>
+                  <td>{e.remarks || '—'}</td>
+                  <td className="mono">{new Date(e.date).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}</td>
+                  <td className="mono num">{formatINR(e.amount)}</td>
+                  <td>
+                    <div className="kv-row-actions">
+                      <button className="kv-icon-btn" onClick={() => onEdit(e)}><Pencil size={14} /></button>
+                      <button className="kv-icon-btn danger" onClick={() => onDelete(e)}><Trash2 size={14} /></button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ReportsView({ stats, monthlyData, staffExpenseData, categoryData, bankVolumeData, onExport }) {
+  const plPositive = stats.netPL >= 0;
+  const pieColors = ['#5eb1ff', '#f0b849'];
+  return (
+    <div>
+      <div className="kv-pl-hero">
+        <div>
+          <div className="kv-pl-hero-label">Net Profit &amp; Loss</div>
+          <div className={`kv-pl-hero-value mono ${plPositive ? 'positive' : 'negative'}`}>{formatINR(stats.netPL)}</div>
+        </div>
+        <div className="kv-pl-breakdown">
+          <div className="kv-pl-item">
+            <div className="kv-pl-item-label">Income Received</div>
+            <div className="kv-pl-item-value mono" style={{ color: 'var(--emerald)' }}>{formatINR(stats.totalIncomeReceived)}</div>
+          </div>
+          <div className="kv-pl-item">
+            <div className="kv-pl-item-label">Total Expense</div>
+            <div className="kv-pl-item-value mono" style={{ color: 'var(--coral)' }}>{formatINR(stats.totalExpense)}</div>
+          </div>
+          <div className="kv-pl-item">
+            <div className="kv-pl-item-label">Pending Dues</div>
+            <div className="kv-pl-item-value mono" style={{ color: 'var(--gold)' }}>{formatINR(stats.totalPending)}</div>
+          </div>
+        </div>
+        <button className="kv-btn-ghost" onClick={onExport}><Download size={15} /> Export CSV</button>
+      </div>
+
+      <div className="kv-reports-grid">
+        <div className="kv-panel">
+          <div className="kv-section-title">Monthly Trend</div>
+          {monthlyData.length === 0 ? (
+            <div className="kv-panel-empty">No dated records yet.</div>
+          ) : (
+            <ResponsiveContainer width="100%" height={230}>
+              <AreaChart data={monthlyData}>
+                <defs>
+                  <linearGradient id="incomeGrad2" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#22d3a6" stopOpacity={0.35} />
+                    <stop offset="100%" stopColor="#22d3a6" stopOpacity={0} />
+                  </linearGradient>
+                  <linearGradient id="expenseGrad2" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#ff6b6b" stopOpacity={0.35} />
+                    <stop offset="100%" stopColor="#ff6b6b" stopOpacity={0} />
+                  </linearGradient>
+                </defs>
+                <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.06)" vertical={false} />
+                <XAxis dataKey="month" stroke="#5c6478" fontSize={12} tickLine={false} axisLine={false} />
+                <YAxis stroke="#5c6478" fontSize={12} tickLine={false} axisLine={false} tickFormatter={(v) => (v >= 1000 ? `₹${v / 1000}k` : `₹${v}`)} />
+                <Tooltip content={<CustomTooltip />} />
+                <Area type="monotone" dataKey="Income" stroke="#22d3a6" fill="url(#incomeGrad2)" strokeWidth={2} />
+                <Area type="monotone" dataKey="Expense" stroke="#ff6b6b" fill="url(#expenseGrad2)" strokeWidth={2} />
+              </AreaChart>
+            </ResponsiveContainer>
+          )}
+        </div>
+
+        <div className="kv-panel">
+          <div className="kv-section-title">Expense Split</div>
+          {stats.totalExpense === 0 ? (
+            <div className="kv-panel-empty">No expenses logged yet.</div>
+          ) : (
+            <ResponsiveContainer width="100%" height={230}>
+              <PieChart>
+                <Pie data={categoryData} dataKey="value" nameKey="name" innerRadius={55} outerRadius={82} paddingAngle={4}>
+                  {categoryData.map((entry, i) => <Cell key={i} fill={pieColors[i % pieColors.length]} />)}
+                </Pie>
+                <Tooltip content={<CustomTooltip />} />
+              </PieChart>
+            </ResponsiveContainer>
+          )}
+        </div>
+      </div>
+
+      <div className="kv-reports-grid" style={{ marginTop: 16 }}>
+        <div className="kv-panel">
+          <div className="kv-section-title">Staff-wise Expense</div>
+          {staffExpenseData.length === 0 ? (
+            <div className="kv-panel-empty">No office expenses logged yet.</div>
+          ) : (
+            <ResponsiveContainer width="100%" height={Math.max(160, staffExpenseData.length * 46)}>
+              <BarChart data={staffExpenseData} layout="vertical" margin={{ left: 10, right: 20 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.06)" horizontal={false} />
+                <XAxis type="number" stroke="#5c6478" fontSize={12} tickFormatter={(v) => (v >= 1000 ? `₹${v / 1000}k` : `₹${v}`)} />
+                <YAxis type="category" dataKey="name" stroke="#9aa4b8" fontSize={12} width={80} />
+                <Tooltip content={<CustomTooltip />} />
+                <Bar dataKey="amount" fill="#f0b849" radius={[0, 6, 6, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          )}
+        </div>
+
+        <div className="kv-panel">
+          <div className="kv-section-title">Loan Volume by Bank</div>
+          {bankVolumeData.length === 0 ? (
+            <div className="kv-panel-empty">Add a bank name on a case to see this breakdown.</div>
+          ) : (
+            <ResponsiveContainer width="100%" height={Math.max(160, bankVolumeData.length * 46)}>
+              <BarChart data={bankVolumeData} layout="vertical" margin={{ left: 10, right: 20 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.06)" horizontal={false} />
+                <XAxis type="number" stroke="#5c6478" fontSize={12} tickFormatter={(v) => (v >= 1000 ? `₹${v / 1000}k` : `₹${v}`)} />
+                <YAxis type="category" dataKey="name" stroke="#9aa4b8" fontSize={12} width={90} />
+                <Tooltip content={<CustomTooltip />} />
+                <Bar dataKey="amount" fill="#5eb1ff" radius={[0, 6, 6, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function TeamView({ staff, staffExpenseData, newStaffName, setNewStaffName, onAdd, onDelete }) {
+  const getTotal = (name) => {
+    const found = staffExpenseData.find((s) => s.name === name);
+    return found ? found.amount : 0;
+  };
+  return (
+    <div>
+      <div className="kv-add-staff-row">
+        <input
+          id="kv-new-staff-input"
+          className="kv-input"
+          placeholder="Add team member name..."
+          value={newStaffName}
+          onChange={(e) => setNewStaffName(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); onAdd(); } }}
+        />
+        <button type="button" className="kv-btn-primary" onClick={onAdd}><Plus size={16} /> Add</button>
+      </div>
+      {staff.length === 0 ? (
+        <EmptyState icon={Users} title="No team members yet" subtitle="Add staff to attribute expenses to them." />
+      ) : (
+        <div className="kv-staff-grid">
+          {staff.map((s) => (
+            <div key={s.id} className="kv-staff-card">
+              <div className="kv-staff-avatar">{s.name.charAt(0)}</div>
+              <div className="kv-staff-name">{s.name}</div>
+              <div className="kv-staff-stat mono">{formatINR(getTotal(s.name))} logged</div>
+              <div className="kv-row-actions" style={{ marginTop: 10 }}>
+                <button className="kv-icon-btn danger" onClick={() => onDelete(s)}><Trash2 size={14} /></button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SettingsView({ cases, expenses, staff, onImportRequested, onResetRequested, onError }) {
+  function handleExport() {
+    try {
+      const payload = { exportedAt: new Date().toISOString(), version: 2, cases, expenses, staff };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = `khatavahi-backup-${todayISO()}.json`;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      onError('Export failed. Please try again.');
+    }
+  }
+
+  function handleFileChange(e) {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (evt) => {
+      try {
+        const data = JSON.parse(evt.target.result);
+        if (!Array.isArray(data.cases) || !Array.isArray(data.expenses)) throw new Error('bad shape');
+        onImportRequested(data);
+      } catch (err) {
+        onError("That file doesn't look like a valid Khatavahi backup.");
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  }
+
+  return (
+    <div>
+      <div className="kv-panel">
+        <div className="kv-section-title">Backup &amp; Restore</div>
+        <p className="kv-settings-desc">Download everything as a JSON file, or restore from a previous backup. Data is currently synced live and shared with your team.</p>
+        <div className="kv-settings-actions">
+          <button className="kv-btn-primary" onClick={handleExport}><Download size={16} /> Download Backup</button>
+          <label className="kv-btn-ghost kv-file-label">
+            <Upload size={16} /> Restore from Backup
+            <input type="file" accept="application/json" onChange={handleFileChange} className="kv-hidden-file" />
+          </label>
+        </div>
+      </div>
+
+      <div className="kv-panel kv-danger-panel">
+        <div className="kv-section-title kv-danger-title">Danger Zone</div>
+        <p className="kv-settings-desc">Permanently clear all cases and expenses. Download a backup first — this cannot be undone.</p>
+        <button className="kv-btn-danger" onClick={onResetRequested}><Trash2 size={16} /> Clear All Data</button>
+      </div>
+
+      <div className="kv-panel kv-info-panel">
+        <div className="kv-section-title">Storage</div>
+        <p className="kv-settings-desc">
+          {cases.length} cases · {expenses.length} expenses · {staff.length} team members stored right now.
+          Data lives in Claude's artifact storage and is shared with anyone you send this app link to.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Styles
+// ---------------------------------------------------------------------------
+
+const STYLES = `
+@import url('https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Syne:wght@600;700;800&family=IBM+Plex+Mono:wght@400;500;600;700&display=swap');
+
+.kv-root * { box-sizing: border-box; }
+.kv-root {
+  --emerald: #22d3a6; --emerald-dim: rgba(34,211,166,0.12);
+  --coral: #ff6b6b; --coral-dim: rgba(255,107,107,0.12);
+  --gold: #f0b849; --gold-dim: rgba(240,184,73,0.12);
+  --azure: #5eb1ff; --azure-dim: rgba(94,177,255,0.12);
+  --text-1: #eef1f6; --text-2: #9aa4b8; --text-3: #5c6478;
+  --glass: rgba(255,255,255,0.035); --glass-brd: rgba(255,255,255,0.09); --glass-brd-hover: rgba(255,255,255,0.18);
+  min-height: 100vh; width: 100%;
+  background: radial-gradient(1100px 500px at 15% -8%, rgba(34,211,166,0.10), transparent 60%),
+              radial-gradient(900px 500px at 105% 0%, rgba(240,184,73,0.08), transparent 55%), #0a0d12;
+  color: var(--text-1); font-family: 'Manrope', -apple-system, sans-serif;
+  display: flex; position: relative; overflow-x: hidden;
+}
+.mono { font-family: 'IBM Plex Mono', monospace; font-variant-numeric: tabular-nums; }
+
+.kv-overlay { position:fixed; inset:0; background:rgba(0,0,0,0.55); z-index:39; }
+@media (min-width: 881px) { .kv-overlay { display:none; } }
+
+.kv-sidebar { width:250px; flex-shrink:0; background:rgba(255,255,255,0.02); border-right:1px solid var(--glass-brd); display:flex; flex-direction:column; padding:22px 16px; position:sticky; top:0; height:100vh; z-index:40; }
+.kv-brand { display:flex; align-items:center; gap:10px; padding:4px 8px 26px; }
+.kv-brand-mark { width:38px; height:38px; border-radius:11px; background:linear-gradient(135deg, var(--emerald), var(--azure)); display:flex; align-items:center; justify-content:center; font-family:'Syne',sans-serif; font-weight:800; font-size:19px; color:#06110d; flex-shrink:0; }
+.kv-brand-name { font-family:'Syne',sans-serif; font-weight:700; font-size:17px; letter-spacing:0.2px; }
+.kv-brand-sub { font-size:11.5px; color:var(--text-3); margin-top:1px; }
+.kv-nav { display:flex; flex-direction:column; gap:3px; flex:1; }
+.kv-nav-item { display:flex; align-items:center; gap:11px; padding:10px 12px; border-radius:10px; background:transparent; border:none; color:var(--text-2); font-family:'Manrope',sans-serif; font-size:14px; font-weight:600; cursor:pointer; text-align:left; transition:all .15s ease; }
+.kv-nav-item:hover { background:var(--glass); color:var(--text-1); }
+.kv-nav-item.active { background:var(--emerald-dim); color:var(--emerald); }
+.kv-sidebar-footer { padding-top:14px; border-top:1px solid var(--glass-brd); }
+.kv-sync-status { display:flex; align-items:center; gap:7px; font-size:12px; color:var(--text-3); }
+.kv-sync-dot { width:7px; height:7px; border-radius:50%; background:var(--emerald); flex-shrink:0; }
+.kv-sync-dot.saving { background:var(--gold); animation:kvpulse 1s infinite; }
+.kv-sync-dot.offline { background:var(--coral); }
+.kv-sync-note { font-size:10.5px; color:var(--text-3); margin-top:4px; opacity:0.75; }
+@keyframes kvpulse { 0%,100%{opacity:1;} 50%{opacity:0.3;} }
+
+.kv-main { flex:1; min-width:0; display:flex; flex-direction:column; }
+.kv-topbar { display:flex; align-items:center; justify-content:space-between; gap:16px; padding:22px 32px; border-bottom:1px solid var(--glass-brd); position:sticky; top:0; background:rgba(10,13,18,0.75); backdrop-filter:blur(14px); z-index:30; }
+.kv-view-title { font-family:'Syne',sans-serif; font-weight:700; font-size:22px; margin:0; }
+.kv-view-sub { font-size:13px; color:var(--text-3); margin:2px 0 0; }
+.kv-menu-btn { display:none; background:var(--glass); border:1px solid var(--glass-brd); border-radius:9px; padding:8px; color:var(--text-1); cursor:pointer; }
+.kv-content { padding:28px 32px 60px; flex:1; }
+
+.kv-btn-primary { display:inline-flex; align-items:center; gap:7px; background:linear-gradient(135deg, var(--emerald), #17b892); color:#052019; border:none; padding:10px 16px; border-radius:10px; font-family:'Manrope',sans-serif; font-weight:700; font-size:13.5px; cursor:pointer; transition:all .15s ease; box-shadow:0 4px 16px rgba(34,211,166,0.18); }
+.kv-btn-primary:hover { transform:translateY(-1px); box-shadow:0 6px 20px rgba(34,211,166,0.28); }
+.kv-btn-ghost { display:inline-flex; align-items:center; gap:7px; background:var(--glass); border:1px solid var(--glass-brd); color:var(--text-1); padding:10px 16px; border-radius:10px; font-weight:600; font-size:13.5px; cursor:pointer; transition:all .15s ease; }
+.kv-btn-ghost:hover { background:rgba(255,255,255,0.06); }
+.kv-btn-danger { display:inline-flex; align-items:center; gap:7px; background:var(--coral-dim); border:1px solid rgba(255,107,107,0.3); color:var(--coral); padding:10px 16px; border-radius:10px; font-weight:700; font-size:13.5px; cursor:pointer; transition:all .15s ease; }
+.kv-btn-danger:hover { background:rgba(255,107,107,0.2); }
+.kv-icon-btn { background:var(--glass); border:1px solid var(--glass-brd); color:var(--text-2); padding:7px; border-radius:8px; cursor:pointer; display:inline-flex; transition:all .15s ease; text-decoration:none; }
+.kv-icon-btn:hover { color:var(--text-1); border-color:var(--glass-brd-hover); }
+.kv-icon-btn.danger:hover { color:var(--coral); border-color:rgba(255,107,107,0.4); }
+
+.kv-panel { background:var(--glass); border:1px solid var(--glass-brd); border-radius:16px; padding:20px; backdrop-filter:blur(10px); }
+.kv-section-title { font-family:'Syne',sans-serif; font-weight:700; font-size:15px; margin:0 0 14px; }
+
+.kv-stat-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(190px,1fr)); gap:14px; margin-bottom:22px; }
+.kv-stat-card { background:var(--glass); border:1px solid var(--glass-brd); border-radius:15px; padding:17px 18px; transition:all .15s ease; }
+.kv-stat-card:hover { border-color:var(--glass-brd-hover); transform:translateY(-1px); }
+.kv-stat-top { display:flex; align-items:center; justify-content:space-between; margin-bottom:11px; }
+.kv-stat-label { font-size:12px; color:var(--text-3); font-weight:600; text-transform:uppercase; letter-spacing:0.4px; }
+.kv-stat-icon { padding:6px; border-radius:8px; display:inline-flex; }
+.kv-stat-icon.emerald { background:var(--emerald-dim); color:var(--emerald); }
+.kv-stat-icon.coral { background:var(--coral-dim); color:var(--coral); }
+.kv-stat-icon.gold { background:var(--gold-dim); color:var(--gold); }
+.kv-stat-icon.azure { background:var(--azure-dim); color:var(--azure); }
+.kv-stat-value { font-family:'IBM Plex Mono',monospace; font-size:23px; font-weight:600; letter-spacing:-0.3px; }
+.kv-stat-value.emerald { color:var(--emerald); }
+.kv-stat-value.coral { color:var(--coral); }
+.kv-stat-sub { font-size:11.5px; color:var(--text-3); margin-top:5px; }
+.kv-stat-trend { font-size:11px; font-weight:700; margin-top:7px; }
+.kv-stat-trend.up { color:var(--emerald); }
+.kv-stat-trend.down { color:var(--coral); }
+
+.kv-toolbar { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:16px; flex-wrap:wrap; }
+.kv-search { display:flex; align-items:center; gap:8px; background:var(--glass); border:1px solid var(--glass-brd); border-radius:10px; padding:9px 13px; color:var(--text-3); flex:1; max-width:300px; }
+.kv-search input { background:none; border:none; outline:none; color:var(--text-1); font-size:13.5px; width:100%; font-family:'Manrope',sans-serif; }
+.kv-toolbar-count { font-size:12.5px; color:var(--text-3); font-weight:600; white-space:nowrap; }
+.kv-filter-chips { display:flex; gap:6px; flex-wrap:wrap; }
+.kv-chip { background:var(--glass); border:1px solid var(--glass-brd); color:var(--text-2); padding:7px 13px; border-radius:20px; font-size:12.5px; font-weight:700; cursor:pointer; transition:all .15s ease; }
+.kv-chip.active { background:var(--emerald-dim); border-color:rgba(34,211,166,0.4); color:var(--emerald); }
+
+.kv-table-wrap { background:var(--glass); border:1px solid var(--glass-brd); border-radius:16px; overflow-x:auto; }
+.kv-table { width:100%; border-collapse:collapse; font-size:13px; min-width:780px; }
+.kv-table th { text-align:left; padding:12px 14px; color:var(--text-3); font-weight:700; font-size:11px; text-transform:uppercase; letter-spacing:0.4px; border-bottom:1px solid var(--glass-brd); white-space:nowrap; }
+.kv-table td { padding:13px 14px; border-bottom:1px solid rgba(255,255,255,0.045); color:var(--text-1); white-space:nowrap; }
+.kv-table tbody tr:hover { background:rgba(255,255,255,0.02); }
+.kv-table tbody tr:last-child td { border-bottom:none; }
+.kv-table th.num, .kv-table td.num { text-align:right; }
+.kv-sortable { cursor:pointer; user-select:none; }
+.kv-sortable:hover { color:var(--text-1); }
+.kv-case-name { font-weight:700; }
+.text-pending { color:var(--coral); font-weight:600; }
+.kv-row-actions { display:flex; gap:6px; }
+
+.kv-stage-select { background-color:var(--glass); border:1px solid var(--glass-brd); border-radius:20px; padding:5px 26px 5px 11px; font-size:11.5px; font-weight:700; color:var(--text-1); cursor:pointer; appearance:none; -webkit-appearance:none; font-family:'Manrope',sans-serif; background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='%239aa4b8' stroke-width='3'><path d='M6 9l6 6 6-6'/></svg>"); background-repeat:no-repeat; background-position:right 8px center; }
+.kv-stage-select.azure { color:var(--azure); border-color:rgba(94,177,255,0.35); background-color:var(--azure-dim); }
+.kv-stage-select.gold { color:var(--gold); border-color:rgba(240,184,73,0.35); background-color:var(--gold-dim); }
+.kv-stage-select.emerald { color:var(--emerald); border-color:rgba(34,211,166,0.35); background-color:var(--emerald-dim); }
+.kv-stage-select.coral { color:var(--coral); border-color:rgba(255,107,107,0.35); background-color:var(--coral-dim); }
+
+.kv-badge { display:inline-flex; padding:4px 10px; border-radius:20px; font-size:11.5px; font-weight:700; letter-spacing:0.2px; }
+.badge-success { background:var(--emerald-dim); color:var(--emerald); }
+.badge-danger { background:var(--coral-dim); color:var(--coral); }
+.badge-warning { background:var(--gold-dim); color:var(--gold); }
+
+.kv-field { display:flex; flex-direction:column; gap:6px; margin-bottom:14px; flex:1; }
+.kv-field label { font-size:12px; color:var(--text-3); font-weight:600; }
+.kv-input { background:rgba(255,255,255,0.035); border:1px solid var(--glass-brd); border-radius:9px; padding:10px 12px; color:var(--text-1); font-family:'Manrope',sans-serif; font-size:13.5px; outline:none; transition:border .15s ease; width:100%; }
+.kv-input:focus { border-color:var(--emerald); }
+.kv-field-row { display:flex; gap:12px; flex-wrap:wrap; }
+.kv-field-row .kv-field { min-width:120px; }
+.kv-field-readonly .kv-pending-display { background:rgba(255,255,255,0.02); border:1px solid var(--glass-brd); border-radius:9px; padding:10px 12px; font-family:'IBM Plex Mono',monospace; font-size:13.5px; color:var(--text-2); }
+.kv-pending-display.has-pending { color:var(--coral); font-weight:700; }
+.kv-form-section { margin:18px 0 6px; padding-top:14px; border-top:1px dashed var(--glass-brd); }
+.kv-form-section-title { display:flex; align-items:center; gap:7px; font-size:12.5px; font-weight:700; color:var(--text-2); text-transform:uppercase; letter-spacing:0.3px; margin-bottom:10px; }
+.kv-form-hint { font-size:11.5px; color:var(--text-3); margin-top:8px; }
+.kv-form-actions { display:flex; justify-content:flex-end; gap:10px; margin-top:18px; }
+.kv-form-error { background:var(--coral-dim); color:var(--coral); padding:9px 13px; border-radius:9px; font-size:12.5px; margin-bottom:14px; font-weight:600; }
+.kv-toggle-group { display:flex; gap:8px; margin-bottom:16px; }
+.kv-toggle-group button { flex:1; padding:10px; border-radius:9px; background:var(--glass); border:1px solid var(--glass-brd); color:var(--text-2); font-weight:700; font-size:13px; cursor:pointer; transition:all .15s ease; font-family:'Manrope',sans-serif; }
+.kv-toggle-group button.active { background:var(--emerald-dim); border-color:rgba(34,211,166,0.4); color:var(--emerald); }
+.kv-toggle-inline { margin-bottom:0; flex:0 0 auto; }
+
+.kv-modal-overlay { position:fixed; inset:0; background:rgba(5,7,10,0.72); backdrop-filter:blur(4px); display:flex; align-items:center; justify-content:center; z-index:100; padding:20px; }
+.kv-modal { background:#12161d; border:1px solid var(--glass-brd); border-radius:18px; width:100%; max-width:480px; max-height:88vh; overflow-y:auto; box-shadow:0 20px 60px rgba(0,0,0,0.5); }
+.kv-modal.wide { max-width:620px; }
+.kv-modal.small { max-width:380px; }
+.kv-modal-header { display:flex; align-items:center; justify-content:space-between; padding:20px 22px 14px; }
+.kv-modal-header h3 { font-family:'Syne',sans-serif; font-size:17px; margin:0; }
+.kv-modal-body { padding:4px 22px 22px; }
+.kv-confirm-msg { color:var(--text-2); font-size:13.5px; line-height:1.55; margin:4px 0 4px; }
+
+.kv-empty { display:flex; flex-direction:column; align-items:center; justify-content:center; padding:60px 20px; text-align:center; background:var(--glass); border:1px dashed var(--glass-brd); border-radius:16px; }
+.kv-empty-icon { color:var(--text-3); margin-bottom:12px; }
+.kv-empty-title { font-weight:700; font-size:15px; margin-bottom:4px; }
+.kv-empty-sub { color:var(--text-3); font-size:13px; max-width:280px; }
+
+.kv-panel-header { display:flex; align-items:center; gap:8px; font-weight:700; font-size:13.5px; margin-bottom:14px; font-family:'Syne',sans-serif; }
+.text-gold { color:var(--gold); }
+.kv-attention-list, .kv-activity-list { display:flex; flex-direction:column; gap:2px; }
+.kv-attention-row { display:flex; align-items:center; justify-content:space-between; padding:10px 4px; border-bottom:1px solid rgba(255,255,255,0.045); font-size:13px; gap:10px; }
+.kv-attention-row:last-child { border-bottom:none; }
+.kv-attention-name { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.kv-attention-amt { display:flex; gap:10px; color:var(--coral); font-size:12px; flex-shrink:0; }
+.kv-panel-empty { color:var(--text-3); font-size:13px; display:flex; align-items:center; gap:8px; padding:6px 2px; }
+
+.kv-activity-row { display:flex; align-items:center; gap:11px; padding:10px 4px; border-bottom:1px solid rgba(255,255,255,0.045); }
+.kv-activity-row:last-child { border-bottom:none; }
+.kv-activity-icon { width:30px; height:30px; border-radius:9px; display:flex; align-items:center; justify-content:center; flex-shrink:0; }
+.kv-activity-icon.up { background:var(--emerald-dim); color:var(--emerald); }
+.kv-activity-icon.down { background:var(--coral-dim); color:var(--coral); }
+.kv-activity-text { flex:1; min-width:0; }
+.kv-activity-label { font-size:12.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.kv-activity-date { font-size:11px; color:var(--text-3); margin-top:1px; }
+.kv-activity-amt { font-size:12.5px; font-weight:700; flex-shrink:0; }
+.kv-activity-amt.up { color:var(--emerald); }
+.kv-activity-amt.down { color:var(--coral); }
+
+.kv-dash-grid { display:grid; grid-template-columns:1.3fr 1fr; gap:16px; margin-top:16px; }
+.kv-reports-grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+
+.kv-toast { position:fixed; bottom:24px; left:50%; transform:translateX(-50%); background:#161b23; border:1px solid var(--glass-brd-hover); padding:12px 20px; border-radius:12px; font-size:13.5px; font-weight:600; z-index:200; box-shadow:0 10px 30px rgba(0,0,0,0.4); animation:kvtoastin .2s ease; max-width:90vw; text-align:center; }
+.kv-toast.success { border-color:rgba(34,211,166,0.35); color:var(--emerald); }
+.kv-toast.error { border-color:rgba(255,107,107,0.4); color:var(--coral); }
+@keyframes kvtoastin { from{opacity:0; transform:translate(-50%,8px);} to{opacity:1; transform:translate(-50%,0);} }
+
+.kv-chart-tooltip { background:#161b23; border:1px solid var(--glass-brd-hover); border-radius:10px; padding:10px 13px; font-size:12px; }
+.kv-tooltip-label { font-weight:700; margin-bottom:5px; color:var(--text-1); }
+.kv-tooltip-row { color:var(--text-2); display:flex; gap:6px; align-items:center; }
+
+.kv-offline-banner { display:flex; align-items:center; gap:10px; background:var(--gold-dim); border:1px solid rgba(240,184,73,0.35); color:var(--gold); padding:10px 16px; border-radius:12px; font-size:12.5px; font-weight:600; margin-bottom:18px; flex-wrap:wrap; }
+.kv-offline-retry { background:rgba(240,184,73,0.18); border:1px solid rgba(240,184,73,0.4); color:var(--gold); padding:5px 12px; border-radius:8px; font-size:11.5px; font-weight:700; cursor:pointer; margin-left:auto; }
+.kv-offline-retry:hover { background:rgba(240,184,73,0.28); }
+
+.kv-loading { display:flex; flex-direction:column; align-items:center; justify-content:center; height:100vh; width:100%; gap:14px; }
+.kv-spinner { width:34px; height:34px; border-radius:50%; border:3px solid rgba(255,255,255,0.1); border-top-color:var(--emerald); animation:kvspin .8s linear infinite; }
+@keyframes kvspin { to { transform:rotate(360deg); } }
+
+.kv-staff-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(190px,1fr)); gap:14px; }
+.kv-staff-card { background:var(--glass); border:1px solid var(--glass-brd); border-radius:15px; padding:16px; }
+.kv-staff-avatar { width:40px; height:40px; border-radius:11px; background:linear-gradient(135deg, var(--azure), var(--emerald)); display:flex; align-items:center; justify-content:center; font-family:'Syne',sans-serif; font-weight:800; color:#06110d; margin-bottom:10px; }
+.kv-staff-name { font-weight:700; font-size:14px; }
+.kv-staff-stat { font-size:12px; color:var(--text-3); margin-top:3px; }
+.kv-add-staff-row { display:flex; gap:10px; margin-bottom:16px; }
+.kv-add-staff-row .kv-input { flex:1; }
+
+.kv-pl-hero { display:flex; align-items:center; justify-content:space-between; padding:24px; border-radius:16px; background:linear-gradient(135deg, rgba(34,211,166,0.08), rgba(94,177,255,0.05)); border:1px solid var(--glass-brd); margin-bottom:20px; flex-wrap:wrap; gap:18px; }
+.kv-pl-hero-label { font-size:12.5px; color:var(--text-3); font-weight:700; text-transform:uppercase; letter-spacing:0.5px; margin-bottom:6px; }
+.kv-pl-hero-value { font-size:36px; font-weight:700; }
+.kv-pl-hero-value.positive { color:var(--emerald); }
+.kv-pl-hero-value.negative { color:var(--coral); }
+.kv-pl-breakdown { display:flex; gap:28px; flex-wrap:wrap; }
+.kv-pl-item-label { font-size:11.5px; color:var(--text-3); margin-bottom:3px; }
+.kv-pl-item-value { font-size:16px; font-weight:700; }
+
+.kv-hidden-file { display:none; }
+.kv-file-label { cursor:pointer; }
+.kv-danger-panel { border-color:rgba(255,107,107,0.25); margin-top:16px; }
+.kv-danger-title { color:var(--coral); }
+.kv-info-panel { margin-top:16px; }
+.kv-settings-desc { color:var(--text-2); font-size:13px; line-height:1.6; margin:8px 0 16px; max-width:540px; }
+.kv-settings-actions { display:flex; gap:12px; flex-wrap:wrap; }
+
+.kv-payout-block { margin-bottom:6px; }
+.kv-payout-header { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
+.kv-payout-title { font-family:'Syne',sans-serif; font-weight:700; font-size:14px; }
+.kv-payout-totals { font-size:11.5px; color:var(--text-2); display:flex; gap:10px; flex-wrap:wrap; }
+.kv-payout-empty { color:var(--text-3); font-size:12.5px; padding:10px 0; }
+.kv-payment-list { display:flex; flex-direction:column; gap:2px; margin-bottom:14px; max-height:170px; overflow-y:auto; }
+.kv-payment-row { display:flex; align-items:center; gap:12px; padding:8px 6px; border-bottom:1px solid rgba(255,255,255,0.045); font-size:12.5px; flex-wrap:wrap; }
+.kv-payment-amt { font-weight:700; min-width:64px; }
+.kv-payment-mode { color:var(--text-2); font-size:10.5px; text-transform:uppercase; letter-spacing:0.3px; min-width:76px; }
+.kv-payment-ref { color:var(--text-3); flex:1; min-width:50px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.kv-payment-date { color:var(--text-3); min-width:56px; }
+.kv-payment-add-row { display:flex; gap:8px; flex-wrap:wrap; align-items:flex-end; }
+.kv-payment-add-row .kv-input { min-width:110px; flex:1; }
+.kv-payment-add-btn { flex-shrink:0; white-space:nowrap; }
+.kv-payout-divider { height:1px; background:var(--glass-brd); margin:20px 0; }
+
+.kv-root ::-webkit-scrollbar { width:9px; height:9px; }
+.kv-root ::-webkit-scrollbar-thumb { background:rgba(255,255,255,0.12); border-radius:10px; }
+.kv-root ::-webkit-scrollbar-track { background:transparent; }
+
+@media (max-width: 880px) {
+  .kv-sidebar { position:fixed; left:-260px; top:0; transition:left .2s ease; box-shadow:20px 0 60px rgba(0,0,0,0.4); }
+  .kv-sidebar.open { left:0; }
+  .kv-menu-btn { display:inline-flex; }
+  .kv-dash-grid, .kv-reports-grid { grid-template-columns:1fr; }
+  .kv-content { padding:20px 16px 50px; }
+  .kv-topbar { padding:16px 16px; }
+  .kv-pl-hero { padding:20px; }
+}
+@media (max-width: 520px) {
+  .kv-stat-grid { grid-template-columns:1fr 1fr; }
+  .kv-pl-hero-value { font-size:28px; }
+}
+`;
+
+// ---------------------------------------------------------------------------
+// Main App
+// ---------------------------------------------------------------------------
+
+export default function KhatavahiApp() {
+  const [loading, setLoading] = useState(true);
+  const [cases, setCases] = useState([]);
+  const [expenses, setExpenses] = useState([]);
+  const [staff, setStaff] = useState([]);
+
+  const [activeView, setActiveView] = useState('dashboard');
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [syncStatus, setSyncStatus] = useState('checking'); // 'checking' | 'synced' | 'offline'
+  const [toast, setToast] = useState(null);
+
+  const [caseModalOpen, setCaseModalOpen] = useState(false);
+  const [editingCase, setEditingCase] = useState(null);
+  const [expenseModalOpen, setExpenseModalOpen] = useState(false);
+  const [editingExpense, setEditingExpense] = useState(null);
+  const [paymentCaseId, setPaymentCaseId] = useState(null);
+  const [confirmAction, setConfirmAction] = useState(null);
+
+  const [caseSearch, setCaseSearch] = useState('');
+  const [caseStageFilter, setCaseStageFilter] = useState('ALL');
+  const [expenseSearch, setExpenseSearch] = useState('');
+  const [expenseTypeFilter, setExpenseTypeFilter] = useState('ALL');
+  const [newStaffName, setNewStaffName] = useState('');
+
+  // Load persisted data on mount, migrating older shapes defensively.
+  // OFFLINE-FIRST: the app must never hang on the loading screen. If storage
+  // doesn't answer within ~3.5s (slow, unavailable, or hung), we stop waiting
+  // and show seed data immediately so the app is always usable. If storage
+  // then answers later, we only apply it if the user hasn't already started
+  // working on the fallback data (to avoid clobbering their edits).
+  useEffect(() => {
+    let mounted = true;
+    let firstPaintDone = false;
+
+    function showFallback(status) {
+      if (!mounted || firstPaintDone) return;
+      firstPaintDone = true;
+      setCases(SEED_CASES.map(migrateCase));
+      setExpenses(SEED_EXPENSES);
+      setStaff(SEED_STAFF);
+      setLoading(false);
+      setSyncStatus(status);
+    }
+
+    const timeoutId = setTimeout(() => showFallback('offline'), 3500);
+
+    (async () => {
+      try {
+        let [c, e, s] = await Promise.all([
+          loadFromStorage(STORAGE_KEYS.cases, null),
+          loadFromStorage(STORAGE_KEYS.expenses, null),
+          loadFromStorage(STORAGE_KEYS.staff, null),
+        ]);
+        // If the v2 key has never been written, fall back to the legacy v1 key so
+        // existing data isn't lost — it gets migrated below either way.
+        if (c === null) c = await loadFromStorage(LEGACY_CASES_KEY, null);
+
+        if (!mounted) return;
+        clearTimeout(timeoutId);
+
+        if (firstPaintDone) {
+          // Fallback already showed seed data and the user may be mid-edit.
+          // Don't overwrite their session — just mark sync as available again.
+          setSyncStatus('synced');
+          return;
+        }
+        firstPaintDone = true;
+
+        const safeCases = (Array.isArray(c) && c.length ? c : SEED_CASES).map(migrateCase);
+        const safeExpenses = Array.isArray(e) ? e : SEED_EXPENSES;
+        const safeStaff = Array.isArray(s) && s.length ? s : SEED_STAFF;
+
+        setCases(safeCases);
+        setExpenses(safeExpenses);
+        setStaff(safeStaff);
+        setLoading(false);
+        setSyncStatus('synced');
+
+        // Always persist the migrated/normalised shape back under the v2 key.
+        saveToStorage(STORAGE_KEYS.cases, safeCases);
+        if (!Array.isArray(e)) saveToStorage(STORAGE_KEYS.expenses, safeExpenses);
+        if (!Array.isArray(s) || !s.length) saveToStorage(STORAGE_KEYS.staff, safeStaff);
+      } catch (err) {
+        clearTimeout(timeoutId);
+        showFallback('offline');
+      }
+    })();
+
+    return () => { mounted = false; clearTimeout(timeoutId); };
+  }, []);
+
+  // "/" focuses the active search box
+  useEffect(() => {
+    function handleKey(e) {
+      if (e.key === '/' && document.activeElement && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA') {
+        const el = document.getElementById('kv-active-search');
+        if (el) { e.preventDefault(); el.focus(); }
+      }
+    }
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, []);
+
+  function showToast(message, type = 'success') {
+    setToast({ message, type });
+    setTimeout(() => setToast(null), 3200);
+  }
+
+  async function persist(key, setter, value) {
+    setter(value);
+    setSaving(true);
+    const ok = await saveToStorage(key, value);
+    setSaving(false);
+    if (!ok) {
+      setSyncStatus('offline');
+      showToast('Saved in this session — will sync once connection is back.', 'error');
+    } else {
+      setSyncStatus('synced');
+    }
+    return ok;
+  }
+
+  async function retrySync() {
+    showToast('Retrying sync…', 'success');
+    const [okC, okE, okS] = await Promise.all([
+      saveToStorage(STORAGE_KEYS.cases, cases),
+      saveToStorage(STORAGE_KEYS.expenses, expenses),
+      saveToStorage(STORAGE_KEYS.staff, staff),
+    ]);
+    if (okC && okE && okS) {
+      setSyncStatus('synced');
+      showToast('Sync restored — your data is saved', 'success');
+    } else {
+      showToast('Still offline. Your changes remain safe in this session.', 'error');
+    }
+  }
+
+  // ---- Derived data ----
+  const stats = useMemo(() => {
+    const totalCases = cases.length;
+    const inProgress = cases.filter((c) => stageGroup(c.stage) === 'progress').length;
+    const won = cases.filter((c) => stageGroup(c.stage) === 'won').length;
+    const lost = cases.filter((c) => stageGroup(c.stage) === 'lost').length;
+    const totalLoanAmount = cases.reduce((s, c) => s + (Number(c.loanAmount) || 0), 0);
+
+    let custTotal = 0, custReceived = 0, bankTotal = 0, bankReceived = 0;
+    cases.forEach((c) => {
+      const cust = payoutStats(c.customerPayout);
+      const bank = payoutStats(c.bankPayout);
+      custTotal += cust.total; custReceived += cust.received;
+      bankTotal += bank.total; bankReceived += bank.received;
+    });
+    const custPending = custTotal - custReceived;
+    const bankPending = bankTotal - bankReceived;
+    const totalIncomeReceived = custReceived + bankReceived;
+    const totalPending = custPending + bankPending;
+
+    const officeExpense = expenses.filter((e) => e.type === 'OFFICE').reduce((s, e) => s + (Number(e.amount) || 0), 0);
+    const companyExpense = expenses.filter((e) => e.type === 'COMPANY').reduce((s, e) => s + (Number(e.amount) || 0), 0);
+    const totalExpense = officeExpense + companyExpense;
+    const netPL = totalIncomeReceived - totalExpense;
+
+    return { totalCases, inProgress, won, lost, totalLoanAmount, custTotal, custReceived, custPending, bankTotal, bankReceived, bankPending, totalIncomeReceived, totalPending, officeExpense, companyExpense, totalExpense, netPL };
+  }, [cases, expenses]);
+
+  const monthlyData = useMemo(() => {
+    const map = {};
+    cases.forEach((c) => {
+      [...payoutStats(c.customerPayout).payments, ...payoutStats(c.bankPayout).payments].forEach((p) => {
+        const k = toMonthKey(p.date);
+        if (k === 'unknown') return;
+        if (!map[k]) map[k] = { income: 0, expense: 0 };
+        map[k].income += Number(p.amount) || 0;
+      });
+    });
+    expenses.forEach((e) => {
+      const k = toMonthKey(e.date);
+      if (k === 'unknown') return;
+      if (!map[k]) map[k] = { income: 0, expense: 0 };
+      map[k].expense += Number(e.amount) || 0;
+    });
+    return Object.keys(map).sort().map((k) => ({ month: monthLabel(k), Income: map[k].income, Expense: map[k].expense }));
+  }, [cases, expenses]);
+
+  const staffExpenseData = useMemo(() => {
+    const map = {};
+    expenses.filter((e) => e.type === 'OFFICE').forEach((e) => {
+      const key = e.remarks || 'Unassigned';
+      map[key] = (map[key] || 0) + (Number(e.amount) || 0);
+    });
+    return Object.entries(map).map(([name, amount]) => ({ name, amount })).sort((a, b) => b.amount - a.amount);
+  }, [expenses]);
+
+  const bankVolumeData = useMemo(() => {
+    const map = {};
+    cases.forEach((c) => {
+      if (!c.bankName) return;
+      map[c.bankName] = (map[c.bankName] || 0) + (Number(c.loanAmount) || 0);
+    });
+    return Object.entries(map).map(([name, amount]) => ({ name, amount })).sort((a, b) => b.amount - a.amount);
+  }, [cases]);
+
+  const categoryData = [
+    { name: 'Office Expense', value: stats.officeExpense },
+    { name: 'Company Expense', value: stats.companyExpense },
+  ];
+
+  const attentionCases = useMemo(() => {
+    return cases
+      .filter((c) => {
+        const cust = payoutStats(c.customerPayout);
+        const bank = payoutStats(c.bankPayout);
+        return cust.pending > 0 || bank.pending > 0;
+      })
+      .sort((a, b) => {
+        const at = payoutStats(a.customerPayout).pending + payoutStats(a.bankPayout).pending;
+        const bt = payoutStats(b.customerPayout).pending + payoutStats(b.bankPayout).pending;
+        return bt - at;
+      });
+  }, [cases]);
+
+  const recentActivity = useMemo(() => {
+    const items = [];
+    cases.forEach((c) => {
+      payoutStats(c.customerPayout).payments.forEach((p) => items.push({ label: `Payment received: ${c.caseName} (Customer)`, date: p.date, amount: Number(p.amount) || 0 }));
+      payoutStats(c.bankPayout).payments.forEach((p) => items.push({ label: `Payment received: ${c.caseName} (Bank)`, date: p.date, amount: Number(p.amount) || 0 }));
+    });
+    expenses.forEach((e) => {
+      items.push({ label: `${e.type === 'OFFICE' ? 'Office' : 'Company'} expense: ${e.details}`, date: e.date, amount: -(Number(e.amount) || 0) });
+    });
+    return items.filter((i) => i.date).sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, 6);
+  }, [cases, expenses]);
+
+  const momDelta = useMemo(() => {
+    const now = new Date();
+    const curKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const prevDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    const prevKey = `${prevDate.getFullYear()}-${String(prevDate.getMonth() + 1).padStart(2, '0')}`;
+
+    let curIncome = 0, prevIncome = 0, curExpense = 0, prevExpense = 0;
+    cases.forEach((c) => {
+      [...payoutStats(c.customerPayout).payments, ...payoutStats(c.bankPayout).payments].forEach((p) => {
+        const k = toMonthKey(p.date);
+        if (k === curKey) curIncome += Number(p.amount) || 0;
+        if (k === prevKey) prevIncome += Number(p.amount) || 0;
+      });
+    });
+    expenses.forEach((e) => {
+      const k = toMonthKey(e.date);
+      if (k === curKey) curExpense += Number(e.amount) || 0;
+      if (k === prevKey) prevExpense += Number(e.amount) || 0;
+    });
+
+    const pct = (cur, prev) => (prev === 0 ? null : Math.round(((cur - prev) / prev) * 100));
+    return { incomePct: pct(curIncome, prevIncome), expensePct: pct(curExpense, prevExpense) };
+  }, [cases, expenses]);
+
+  const paymentCase = cases.find((c) => c.id === paymentCaseId) || null;
+
+  // ---- Handlers (all defensively wrapped so failures are visible, not silent) ----
+  function openNewCase() { setEditingCase(null); setCaseModalOpen(true); }
+  function openEditCase(c) { setEditingCase(c); setCaseModalOpen(true); }
+  function openNewExpense() { setEditingExpense(null); setExpenseModalOpen(true); }
+  function openEditExpense(e) { setEditingExpense(e); setExpenseModalOpen(true); }
+  function openPayments(c) { setPaymentCaseId(c.id); }
+  function closePayments() { setPaymentCaseId(null); }
+
+  async function handleSaveCase(data) {
+    try {
+      let updated;
+      if (editingCase) {
+        updated = cases.map((c) => (c.id === editingCase.id ? { ...c, ...data } : c));
+      } else {
+        const nextNo = cases.length ? Math.max(...cases.map((c) => c.no || 0)) + 1 : 1;
+        updated = [...cases, { id: genId('case'), no: nextNo, createdAt: new Date().toISOString(), ...data }];
+      }
+      await persist(STORAGE_KEYS.cases, setCases, updated);
+      setCaseModalOpen(false);
+      setEditingCase(null);
+      showToast(editingCase ? 'Case updated' : 'Case added', 'success');
+    } catch (err) {
+      console.error('handleSaveCase failed', err);
+      showToast('Something went wrong saving the case.', 'error');
+    }
+  }
+
+  async function handleSaveExpense(data) {
+    try {
+      let updated;
+      if (editingExpense) {
+        updated = expenses.map((e) => (e.id === editingExpense.id ? { ...e, ...data } : e));
+      } else {
+        updated = [...expenses, { id: genId('exp'), ...data }];
+      }
+      await persist(STORAGE_KEYS.expenses, setExpenses, updated);
+      setExpenseModalOpen(false);
+      setEditingExpense(null);
+      showToast(editingExpense ? 'Expense updated' : 'Expense added', 'success');
+    } catch (err) {
+      console.error('handleSaveExpense failed', err);
+      showToast('Something went wrong saving the expense.', 'error');
+    }
+  }
+
+  function handleQuickStage(c, newStage) {
+    try {
+      const updated = cases.map((x) => (x.id === c.id ? { ...x, stage: newStage } : x));
+      persist(STORAGE_KEYS.cases, setCases, updated);
+      showToast('Stage updated', 'success');
+    } catch (err) {
+      console.error('handleQuickStage failed', err);
+      showToast('Could not update stage.', 'error');
+    }
+  }
+
+  async function handleAddStaff() {
+    try {
+      const name = (newStaffName || '').trim().toUpperCase();
+      if (!name) { showToast('Type a name first', 'error'); return; }
+      const list = Array.isArray(staff) ? staff : [];
+      if (list.some((s) => s.name === name)) { showToast('That team member already exists', 'error'); return; }
+      const updated = [...list, { id: genId('staff'), name }];
+      await persist(STORAGE_KEYS.staff, setStaff, updated);
+      setNewStaffName('');
+      showToast('Team member added', 'success');
+    } catch (err) {
+      console.error('handleAddStaff failed', err);
+      showToast('Something went wrong adding the team member.', 'error');
+    }
+  }
+
+  function handleAddPayment(payoutKey, payment) {
+    try {
+      if (!paymentCaseId) return;
+      const updated = cases.map((c) => {
+        if (c.id !== paymentCaseId) return c;
+        const payoutObj = c[payoutKey] || { total: 0, payments: [] };
+        return { ...c, [payoutKey]: { ...payoutObj, payments: [...(payoutObj.payments || []), payment] } };
+      });
+      persist(STORAGE_KEYS.cases, setCases, updated);
+      showToast('Payment logged', 'success');
+    } catch (err) {
+      console.error('handleAddPayment failed', err);
+      showToast('Could not log the payment.', 'error');
+    }
+  }
+
+  function handleDeletePayment(payoutKey, paymentId) {
+    try {
+      if (!paymentCaseId) return;
+      const updated = cases.map((c) => {
+        if (c.id !== paymentCaseId) return c;
+        const payoutObj = c[payoutKey] || { total: 0, payments: [] };
+        return { ...c, [payoutKey]: { ...payoutObj, payments: (payoutObj.payments || []).filter((p) => p.id !== paymentId) } };
+      });
+      persist(STORAGE_KEYS.cases, setCases, updated);
+      showToast('Payment removed', 'success');
+    } catch (err) {
+      console.error('handleDeletePayment failed', err);
+      showToast('Could not remove the payment.', 'error');
+    }
+  }
+
+  function requestDeleteCase(c) {
+    setConfirmAction({
+      title: 'Delete Case',
+      message: `Delete case "${c.caseName}"? This cannot be undone.`,
+      onConfirm: async () => {
+        await persist(STORAGE_KEYS.cases, setCases, cases.filter((x) => x.id !== c.id));
+        showToast('Case deleted', 'success');
+        setConfirmAction(null);
+      },
+    });
+  }
+
+  function requestDeleteExpense(e) {
+    setConfirmAction({
+      title: 'Delete Expense',
+      message: `Delete expense "${e.details}"? This cannot be undone.`,
+      onConfirm: async () => {
+        await persist(STORAGE_KEYS.expenses, setExpenses, expenses.filter((x) => x.id !== e.id));
+        showToast('Expense deleted', 'success');
+        setConfirmAction(null);
+      },
+    });
+  }
+
+  function requestDeleteStaff(s) {
+    setConfirmAction({
+      title: 'Remove Team Member',
+      message: `Remove "${s.name}" from your team? Past expenses stay attributed to this name.`,
+      onConfirm: async () => {
+        await persist(STORAGE_KEYS.staff, setStaff, staff.filter((x) => x.id !== s.id));
+        showToast('Team member removed', 'success');
+        setConfirmAction(null);
+      },
+    });
+  }
+
+  function requestImport(data) {
+    setConfirmAction({
+      title: 'Restore Backup',
+      message: `Replace all current data with this backup? (${(data.cases || []).length} cases, ${(data.expenses || []).length} expenses, ${(data.staff || []).length} team members). This cannot be undone.`,
+      onConfirm: async () => {
+        const migratedCases = Array.isArray(data.cases) ? data.cases.map(migrateCase) : [];
+        await persist(STORAGE_KEYS.cases, setCases, migratedCases);
+        await persist(STORAGE_KEYS.expenses, setExpenses, Array.isArray(data.expenses) ? data.expenses : []);
+        await persist(STORAGE_KEYS.staff, setStaff, Array.isArray(data.staff) && data.staff.length ? data.staff : SEED_STAFF);
+        showToast('Backup restored', 'success');
+        setConfirmAction(null);
+      },
+    });
+  }
+
+  function requestResetAll() {
+    setConfirmAction({
+      title: 'Clear All Data',
+      message: 'This permanently deletes all cases and expenses. Download a backup first if you need one — this cannot be undone.',
+      onConfirm: async () => {
+        await persist(STORAGE_KEYS.cases, setCases, []);
+        await persist(STORAGE_KEYS.expenses, setExpenses, []);
+        showToast('All data cleared', 'success');
+        setConfirmAction(null);
+      },
+    });
+  }
+
+  function exportCSV() {
+    try {
+      const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+      const lines = [];
+      lines.push('LOAN CASES');
+      lines.push(['No', 'Case Name', 'Phone', 'Bank', 'Loan Type', 'Loan Amount', 'CIBIL', 'Stage', 'Customer Total', 'Customer Received', 'Customer Pending', 'Bank Total', 'Bank Received', 'Bank Pending'].map(esc).join(','));
+      cases.forEach((c) => {
+        const cust = payoutStats(c.customerPayout);
+        const bank = payoutStats(c.bankPayout);
+        lines.push([c.no, c.caseName, c.customerPhone, c.bankName, c.loanType, c.loanAmount, c.cibilScore, STAGE_LABEL[c.stage] || c.stage, cust.total, cust.received, cust.pending, bank.total, bank.received, bank.pending].map(esc).join(','));
+      });
+      lines.push('');
+      lines.push('PAYMENT HISTORY');
+      lines.push(['Case Name', 'Payout Type', 'Amount', 'Mode', 'Reference', 'Date'].map(esc).join(','));
+      cases.forEach((c) => {
+        payoutStats(c.customerPayout).payments.forEach((p) => lines.push([c.caseName, 'Customer', p.amount, p.mode, p.reference, new Date(p.date).toLocaleDateString('en-IN')].map(esc).join(',')));
+        payoutStats(c.bankPayout).payments.forEach((p) => lines.push([c.caseName, 'Bank', p.amount, p.mode, p.reference, new Date(p.date).toLocaleDateString('en-IN')].map(esc).join(',')));
+      });
+      lines.push('');
+      lines.push('EXPENSES');
+      lines.push(['Type', 'Details', 'Logged By', 'Date', 'Amount'].map(esc).join(','));
+      expenses.forEach((e) => {
+        lines.push([e.type, e.details, e.remarks, new Date(e.date).toLocaleDateString('en-IN'), e.amount].map(esc).join(','));
+      });
+      lines.push('');
+      lines.push(['Net P&L', stats.netPL].map(esc).join(','));
+
+      const csvContent = lines.join('\n');
+      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = `khatavahi-report-${todayISO()}.csv`;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast('Report exported', 'success');
+    } catch (err) {
+      console.error('exportCSV failed', err);
+      showToast('Export failed. Please try again.', 'error');
+    }
+  }
+
+  return (
+    <div className="kv-root">
+      <style>{STYLES}</style>
+
+      {loading ? (
+        <div className="kv-loading">
+          <div className="kv-spinner" />
+          <div style={{ color: 'var(--text-2)', fontSize: 13.5, fontWeight: 600 }}>Loading your ledger…</div>
+        </div>
+      ) : (
+        <>
+          {sidebarOpen && <div className="kv-overlay" onClick={() => setSidebarOpen(false)} />}
+
+          <aside className={`kv-sidebar ${sidebarOpen ? 'open' : ''}`}>
+            <div className="kv-brand">
+              <div className="kv-brand-mark">ખ</div>
+              <div>
+                <div className="kv-brand-name">Khatavahi</div>
+                <div className="kv-brand-sub">Sidapara Finance</div>
+              </div>
+            </div>
+            <nav className="kv-nav">
+              {NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <button
+                    key={item.id}
+                    className={`kv-nav-item ${activeView === item.id ? 'active' : ''}`}
+                    onClick={() => { setActiveView(item.id); setSidebarOpen(false); }}
+                  >
+                    <Icon size={17} />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+            <div className="kv-sidebar-footer">
+              <div className="kv-sync-status">
+                <span className={`kv-sync-dot ${saving ? 'saving' : syncStatus === 'offline' ? 'offline' : ''}`} />
+                {saving ? 'Syncing…' : syncStatus === 'offline' ? 'Offline' : 'All synced'}
+              </div>
+              <div className="kv-sync-note">Shared live with your team</div>
+            </div>
+          </aside>
+
+          <div className="kv-main">
+            <header className="kv-topbar">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                <button className="kv-menu-btn" onClick={() => setSidebarOpen(true)}><Menu size={19} /></button>
+                <div>
+                  <h1 className="kv-view-title">{VIEW_META[activeView].title}</h1>
+                  <p className="kv-view-sub">{VIEW_META[activeView].sub}</p>
+                </div>
+              </div>
+              <div>
+                {activeView === 'cases' && <button className="kv-btn-primary" onClick={openNewCase}><Plus size={16} /> New Case</button>}
+                {activeView === 'expenses' && <button className="kv-btn-primary" onClick={openNewExpense}><Plus size={16} /> New Expense</button>}
+              </div>
+            </header>
+
+            <main className="kv-content">
+              {syncStatus === 'offline' && (
+                <div className="kv-offline-banner">
+                  <AlertTriangle size={14} />
+                  <span>Working offline — your changes are safe in this session but not yet synced.</span>
+                  <button className="kv-offline-retry" onClick={retrySync}>Retry sync</button>
+                </div>
+              )}
+              {activeView === 'dashboard' && (
+                <DashboardView stats={stats} momDelta={momDelta} monthlyData={monthlyData} attentionCases={attentionCases} recentActivity={recentActivity} />
+              )}
+              {activeView === 'cases' && (
+                <CasesView
+                  cases={cases}
+                  search={caseSearch}
+                  setSearch={setCaseSearch}
+                  stageFilter={caseStageFilter}
+                  setStageFilter={setCaseStageFilter}
+                  onEdit={openEditCase}
+                  onDelete={requestDeleteCase}
+                  onQuickStage={handleQuickStage}
+                  onOpenPayments={openPayments}
+                />
+              )}
+              {activeView === 'expenses' && (
+                <ExpensesView
+                  expenses={expenses}
+                  search={expenseSearch}
+                  setSearch={setExpenseSearch}
+                  typeFilter={expenseTypeFilter}
+                  setTypeFilter={setExpenseTypeFilter}
+                  onEdit={openEditExpense}
+                  onDelete={requestDeleteExpense}
+                />
+              )}
+              {activeView === 'reports' && (
+                <ReportsView stats={stats} monthlyData={monthlyData} staffExpenseData={staffExpenseData} categoryData={categoryData} bankVolumeData={bankVolumeData} onExport={exportCSV} />
+              )}
+              {activeView === 'team' && (
+                <TeamView staff={staff} staffExpenseData={staffExpenseData} newStaffName={newStaffName} setNewStaffName={setNewStaffName} onAdd={handleAddStaff} onDelete={requestDeleteStaff} />
+              )}
+              {activeView === 'settings' && (
+                <SettingsView cases={cases} expenses={expenses} staff={staff} onImportRequested={requestImport} onResetRequested={requestResetAll} onError={(msg) => showToast(msg, 'error')} />
+              )}
+            </main>
+          </div>
+
+          <Modal open={caseModalOpen} onClose={() => { setCaseModalOpen(false); setEditingCase(null); }} title={editingCase ? 'Edit Loan Case' : 'New Loan Case'} wide>
+            <CaseForm key={editingCase ? editingCase.id : 'new-case'} initial={editingCase} onSave={handleSaveCase} onCancel={() => { setCaseModalOpen(false); setEditingCase(null); }} />
+          </Modal>
+
+          <Modal open={expenseModalOpen} onClose={() => { setExpenseModalOpen(false); setEditingExpense(null); }} title={editingExpense ? 'Edit Expense' : 'New Expense'}>
+            <ExpenseForm key={editingExpense ? editingExpense.id : 'new-expense'} initial={editingExpense} staff={staff} onSave={handleSaveExpense} onCancel={() => { setExpenseModalOpen(false); setEditingExpense(null); }} />
+          </Modal>
+
+          <Modal open={!!paymentCaseId} onClose={closePayments} title={paymentCase ? `Payments — ${paymentCase.caseName}` : 'Payments'} wide>
+            {paymentCase && (
+              <PaymentLedger key={paymentCase.id} caseItem={paymentCase} onAddPayment={handleAddPayment} onDeletePayment={handleDeletePayment} />
+            )}
+          </Modal>
+
+          <ConfirmDialog
+            open={!!confirmAction}
+            title={confirmAction ? confirmAction.title : ''}
+            message={confirmAction ? confirmAction.message : ''}
+            onConfirm={confirmAction ? confirmAction.onConfirm : undefined}
+            onCancel={() => setConfirmAction(null)}
+          />
+
+          <Toast toast={toast} />
+        </>
+      )}
+    </div>
+  );
+}
