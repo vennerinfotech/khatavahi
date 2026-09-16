@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "concurrently \"node server/server.js\" \"vite\"",
+    "dev": "concurrently \"node server/server.js\" \"vite --force\"",
     "build": "vite build",
     "start": "node server/server.js",
     "init-db": "node server/initDb.js"
