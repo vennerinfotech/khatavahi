@@ -6,9 +6,17 @@ dotenv.config();
 
 const { Client } = pg;
 
-const defaultConnectionString = 'postgresql://postgres:postgres@localhost:5432/postgres';
-const targetDbName = 'khatavahi_db';
-const targetConnectionString = process.env.DATABASE_URL || `postgresql://postgres:postgres@localhost:5432/${targetDbName}`;
+const targetConnectionString = process.env.DATABASE_URL || 'postgresql://postgres:admin123@localhost:5433/khatavahi_db';
+let defaultConnectionString = 'postgresql://postgres:admin123@localhost:5433/postgres';
+let targetDbName = 'khatavahi_db';
+try {
+  const parsedUrl = new URL(targetConnectionString);
+  targetDbName = parsedUrl.pathname.replace(/^\//, '') || 'khatavahi_db';
+  parsedUrl.pathname = '/postgres';
+  defaultConnectionString = parsedUrl.toString();
+} catch (e) {
+  // fallback to defaults
+}
 
 export async function initDatabase() {
   console.log('--- Initializing PostgreSQL Database ---');

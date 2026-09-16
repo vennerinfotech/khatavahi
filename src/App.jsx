@@ -20,7 +20,6 @@ const NAV_ITEMS = [
   { id: 'expenses', label: 'Expenses', icon: Receipt },
   { id: 'reports', label: 'Reports & P&L', icon: BarChart3 },
   { id: 'team', label: 'Team', icon: Users },
-  { id: 'settings', label: 'Data & Settings', icon: Settings },
 ];
 
 const VIEW_META = {
@@ -29,7 +28,6 @@ const VIEW_META = {
   expenses: { title: 'Expenses', sub: 'Office running costs and company expenses' },
   reports: { title: 'Reports & P&L', sub: 'Trends, staff spend, bank mix and exports' },
   team: { title: 'Team', sub: 'Staff who log and own expenses' },
-  settings: { title: 'Data & Settings', sub: 'PostgreSQL database, backups and system health' },
 };
 
 const STAGE_OPTIONS = [
@@ -1727,17 +1725,6 @@ export default function App() {
           )}
           {activeView === 'team' && (
             <TeamView staff={staff} staffExpenseData={staffExpenseData} newStaffName={newStaffName} setNewStaffName={setNewStaffName} onAdd={handleAddStaff} onDelete={requestDeleteStaff} />
-          )}
-          {activeView === 'settings' && (
-            <SettingsView
-              cases={cases}
-              expenses={expenses}
-              staff={staff}
-              user={user}
-              onExportJSON={exportJSONBackup}
-              onImportRequested={requestImport}
-              onResetRequested={requestResetAll}
-            />
           )}
         </main>
       </div>
