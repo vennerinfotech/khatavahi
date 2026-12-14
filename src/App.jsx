@@ -3,7 +3,7 @@ import {
   LayoutDashboard, Briefcase, Receipt, BarChart3, Users, Settings, Plus, X,
   Trash2, Pencil, Search, AlertTriangle, TrendingUp, TrendingDown, Download,
   Upload, Check, Building2, Menu, ArrowUpRight, ArrowDownRight, Clock,
-  Wallet, MessageCircle, Landmark, LogOut, Key, Database, RefreshCw, UserCheck
+  Wallet, MessageCircle, Landmark, LogOut, Key, Database, RefreshCw, UserCheck, Calendar
 } from 'lucide-react';
 import {
   ResponsiveContainer, AreaChart, Area, BarChart, Bar, PieChart, Pie, Cell,
@@ -69,6 +69,20 @@ const toMonthKey = (dateStr) => {
   const d = new Date(dateStr);
   if (isNaN(d.getTime())) return 'unknown';
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+};
+
+const toDateKey = (dateStr) => {
+  if (!dateStr) return 'unknown';
+  if (typeof dateStr === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return dateStr;
+  const d = new Date(dateStr);
+  if (isNaN(d.getTime())) return 'unknown';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
+const toYearKey = (dateStr) => {
+  const d = new Date(dateStr);
+  if (isNaN(d.getTime())) return 'unknown';
+  return String(d.getFullYear());
 };
 
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -185,7 +199,7 @@ function CustomTooltip({ active, payload, label }) {
   );
 }
 
-function StatCard({ label, value, icon: Icon, tone = 'azure', sub, trend, trendInverse }) {
+function StatCard({ label, value, icon: Icon, tone = 'azure', sub, trend, trendInverse, trendLabel = 'vs last month' }) {
   const trendGood = trend != null ? (trendInverse ? trend <= 0 : trend >= 0) : null;
   return (
     <div className="kv-stat-card">
@@ -197,7 +211,7 @@ function StatCard({ label, value, icon: Icon, tone = 'azure', sub, trend, trendI
       {sub && <div className="kv-stat-sub">{sub}</div>}
       {trend != null && (
         <div style={{ fontSize: 11.5, fontWeight: 700, marginTop: 6, color: trendGood ? 'var(--emerald)' : 'var(--coral)' }}>
-          {trend >= 0 ? '▲' : '▼'} {Math.abs(trend)}% vs last month
+          {trend >= 0 ? '▲' : '▼'} {Math.abs(trend)}% {trendLabel}
         </div>
       )}
     </div>
@@ -639,25 +653,128 @@ function PaymentLedger({ caseItem, onAddPayment, onDeletePayment }) {
 // VIEWS
 // ---------------------------------------------------------------------------
 
-function DashboardView({ stats, momDelta, monthlyData, attentionCases, recentActivity }) {
+function DashboardView({
+  stats, momDelta, monthlyData, attentionCases, recentActivity,
+  filterMode, setFilterMode, filterDate, setFilterDate,
+  filterMonth, setFilterMonth, filterMonthYear, setFilterMonthYear,
+  filterYear, setFilterYear, availableYears
+}) {
   const plPositive = stats.netPL >= 0;
+
+  const activePeriodLabel = (() => {
+    if (filterMode === 'ALL') return 'All Time';
+    if (filterMode === 'DATE') {
+      const d = new Date(filterDate + 'T00:00:00');
+      return isNaN(d.getTime()) ? filterDate : d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+    }
+    if (filterMode === 'MONTH') return `${MONTH_NAMES[filterMonth - 1]} ${filterMonthYear}`;
+    if (filterMode === 'YEAR') return String(filterYear);
+    return 'All Time';
+  })();
+
+  const trendTitle = filterMode === 'MONTH'
+    ? `Daily Income vs Expense (${activePeriodLabel})`
+    : filterMode === 'YEAR'
+      ? `Monthly Income vs Expense (${activePeriodLabel})`
+      : filterMode === 'DATE'
+        ? `Income vs Expense (${activePeriodLabel})`
+        : 'Income vs Expense Trend';
+
   return (
     <div>
+      <div className="kv-dash-filter-bar">
+        <div className="kv-dash-filter-left">
+          <div className="kv-filter-chips">
+            <button className={`kv-chip ${filterMode === 'ALL' ? 'active' : ''}`} onClick={() => setFilterMode('ALL')}>All Time</button>
+            <button className={`kv-chip ${filterMode === 'DATE' ? 'active' : ''}`} onClick={() => setFilterMode('DATE')}>Date</button>
+            <button className={`kv-chip ${filterMode === 'MONTH' ? 'active' : ''}`} onClick={() => setFilterMode('MONTH')}>Month</button>
+            <button className={`kv-chip ${filterMode === 'YEAR' ? 'active' : ''}`} onClick={() => setFilterMode('YEAR')}>Year</button>
+          </div>
+
+          {filterMode === 'DATE' && (
+            <input
+              type="date"
+              className="kv-input kv-dash-filter-input"
+              value={filterDate}
+              onChange={(e) => e.target.value && setFilterDate(e.target.value)}
+            />
+          )}
+
+          {filterMode === 'MONTH' && (
+            <div className="kv-dash-filter-selects">
+              <select
+                className="kv-input kv-dash-filter-input"
+                value={filterMonth}
+                onChange={(e) => setFilterMonth(Number(e.target.value))}
+              >
+                {MONTH_NAMES.map((name, idx) => (
+                  <option key={name} value={idx + 1}>{name}</option>
+                ))}
+              </select>
+              <select
+                className="kv-input kv-dash-filter-input"
+                value={filterMonthYear}
+                onChange={(e) => setFilterMonthYear(Number(e.target.value))}
+              >
+                {availableYears.map((y) => (
+                  <option key={y} value={y}>{y}</option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {filterMode === 'YEAR' && (
+            <select
+              className="kv-input kv-dash-filter-input"
+              value={filterYear}
+              onChange={(e) => setFilterYear(Number(e.target.value))}
+            >
+              {availableYears.map((y) => (
+                <option key={y} value={y}>{y}</option>
+              ))}
+            </select>
+          )}
+        </div>
+
+        <div className="kv-dash-filter-right">
+          <span className="kv-dash-period-badge">
+            <Calendar size={14} />
+            <span>{activePeriodLabel}</span>
+          </span>
+          {filterMode !== 'ALL' && (
+            <button className="kv-chip" onClick={() => setFilterMode('ALL')} title="Reset to All Time">
+              Reset
+            </button>
+          )}
+        </div>
+      </div>
+
       <div className="kv-stat-grid">
         <StatCard label="Total Cases" value={stats.totalCases} icon={Briefcase} tone="azure" sub={`${stats.inProgress} active · ${stats.won} won · ${stats.lost} lost`} />
         <StatCard label="Loan Sourced" value={formatINR(stats.totalLoanAmount)} icon={Landmark} tone="azure" />
-        <StatCard label="Income Received" value={formatINR(stats.totalIncomeReceived)} icon={ArrowUpRight} tone="emerald" trend={momDelta.incomePct} />
+        <StatCard label="Income Received" value={formatINR(stats.totalIncomeReceived)} icon={ArrowUpRight} tone="emerald" trend={momDelta.incomePct} trendLabel={momDelta.label} />
         <StatCard label="Pending Dues" value={formatINR(stats.totalPending)} icon={Clock} tone="gold" />
-        <StatCard label="Office Expense" value={formatINR(stats.officeExpense)} icon={Receipt} tone="coral" trend={momDelta.expensePct} trendInverse />
+        <StatCard label="Office Expense" value={formatINR(stats.officeExpense)} icon={Receipt} tone="coral" trend={momDelta.expensePct} trendInverse trendLabel={momDelta.label} />
         <StatCard label="Company Expense" value={formatINR(stats.companyExpense)} icon={Building2} tone="coral" />
         <StatCard label="Net P&L" value={formatINR(stats.netPL)} icon={plPositive ? TrendingUp : TrendingDown} tone={plPositive ? 'emerald' : 'coral'} />
       </div>
 
       <div className="kv-dash-grid">
         <div className="kv-panel">
-          <div className="kv-section-title">Income vs Expense Trend</div>
+          <div className="kv-section-title">{trendTitle}</div>
           {monthlyData.length === 0 ? (
             <div style={{ color: 'var(--text-muted)', fontSize: 13, padding: '20px 0' }}>Not enough records yet to chart trend.</div>
+          ) : filterMode === 'DATE' ? (
+            <ResponsiveContainer width="100%" height={240}>
+              <BarChart data={monthlyData} barSize={44}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+                <XAxis dataKey="month" stroke="#94a3b8" fontSize={12} tickLine={false} axisLine={false} />
+                <YAxis stroke="#94a3b8" fontSize={12} tickLine={false} axisLine={false} tickFormatter={(v) => (v >= 1000 ? `₹${v / 1000}k` : `₹${v}`)} />
+                <Tooltip content={<CustomTooltip />} />
+                <Bar dataKey="Income" fill="#059669" radius={[6, 6, 0, 0]} />
+                <Bar dataKey="Expense" fill="#dc2626" radius={[6, 6, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
           ) : (
             <ResponsiveContainer width="100%" height={240}>
               <AreaChart data={monthlyData}>
@@ -1168,6 +1285,13 @@ export default function App() {
   const [expenseTypeFilter, setExpenseTypeFilter] = useState('ALL');
   const [newStaffName, setNewStaffName] = useState('');
 
+  // Dashboard Date-Wise Filter State
+  const [dashFilterMode, setDashFilterMode] = useState('ALL'); // 'ALL' | 'DATE' | 'MONTH' | 'YEAR'
+  const [dashDate, setDashDate] = useState(() => todayISO());
+  const [dashMonth, setDashMonth] = useState(() => new Date().getMonth() + 1);
+  const [dashMonthYear, setDashMonthYear] = useState(() => new Date().getFullYear());
+  const [dashYear, setDashYear] = useState(() => new Date().getFullYear());
+
   function showToast(message, type = 'success') {
     setToast({ message, type });
     setTimeout(() => setToast(null), 3200);
@@ -1345,6 +1469,219 @@ export default function App() {
     const pct = (cur, prev) => (prev === 0 ? null : Math.round(((cur - prev) / prev) * 100));
     return { incomePct: pct(curIncome, prevIncome), expensePct: pct(curExpense, prevExpense) };
   }, [cases, expenses]);
+
+  // Dashboard Date-Filtered Analytics
+  const availableYears = useMemo(() => {
+    const yrs = new Set([new Date().getFullYear(), dashYear, dashMonthYear]);
+    cases.forEach((c) => {
+      const cy = toYearKey(c.createdAt);
+      if (cy !== 'unknown') yrs.add(Number(cy));
+      [...payoutStats(c.customerPayout).payments, ...payoutStats(c.bankPayout).payments].forEach((p) => {
+        const py = toYearKey(p.date);
+        if (py !== 'unknown') yrs.add(Number(py));
+      });
+    });
+    expenses.forEach((e) => {
+      const ey = toYearKey(e.date);
+      if (ey !== 'unknown') yrs.add(Number(ey));
+    });
+    return Array.from(yrs).sort((a, b) => b - a);
+  }, [cases, expenses, dashYear, dashMonthYear]);
+
+  const dashPeriodKey = `${dashMonthYear}-${String(dashMonth).padStart(2, '0')}`;
+
+  const matchesDashPeriod = (dateStr) => {
+    if (dashFilterMode === 'ALL') return true;
+    if (!dateStr) return false;
+    if (dashFilterMode === 'DATE') return toDateKey(dateStr) === dashDate;
+    if (dashFilterMode === 'MONTH') return toMonthKey(dateStr) === dashPeriodKey;
+    if (dashFilterMode === 'YEAR') return toYearKey(dateStr) === String(dashYear);
+    return true;
+  };
+
+  const dashStats = useMemo(() => {
+    if (dashFilterMode === 'ALL') return stats;
+
+    const filteredCases = cases.filter((c) => matchesDashPeriod(c.createdAt));
+    const totalCases = filteredCases.length;
+    const inProgress = filteredCases.filter((c) => stageGroup(c.stage) === 'progress').length;
+    const won = filteredCases.filter((c) => stageGroup(c.stage) === 'won').length;
+    const lost = filteredCases.filter((c) => stageGroup(c.stage) === 'lost').length;
+    const totalLoanAmount = filteredCases.reduce((s, c) => s + (Number(c.loanAmount) || 0), 0);
+
+    let custPending = 0, bankPending = 0;
+    filteredCases.forEach((c) => {
+      custPending += payoutStats(c.customerPayout).pending;
+      bankPending += payoutStats(c.bankPayout).pending;
+    });
+
+    let custReceived = 0, bankReceived = 0;
+    cases.forEach((c) => {
+      payoutStats(c.customerPayout).payments.forEach((p) => {
+        if (matchesDashPeriod(p.date)) custReceived += Number(p.amount) || 0;
+      });
+      payoutStats(c.bankPayout).payments.forEach((p) => {
+        if (matchesDashPeriod(p.date)) bankReceived += Number(p.amount) || 0;
+      });
+    });
+
+    const totalIncomeReceived = custReceived + bankReceived;
+    const totalPending = custPending + bankPending;
+
+    const filteredExpenses = expenses.filter((e) => matchesDashPeriod(e.date));
+    const officeExpense = filteredExpenses.filter((e) => e.type === 'OFFICE').reduce((s, e) => s + (Number(e.amount) || 0), 0);
+    const companyExpense = filteredExpenses.filter((e) => e.type === 'COMPANY').reduce((s, e) => s + (Number(e.amount) || 0), 0);
+    const totalExpense = officeExpense + companyExpense;
+    const netPL = totalIncomeReceived - totalExpense;
+
+    return {
+      totalCases, inProgress, won, lost, totalLoanAmount,
+      custReceived, custPending, bankReceived, bankPending,
+      totalIncomeReceived, totalPending, officeExpense, companyExpense, totalExpense, netPL,
+    };
+  }, [cases, expenses, stats, dashFilterMode, dashDate, dashPeriodKey, dashYear]);
+
+  const dashTrendData = useMemo(() => {
+    if (dashFilterMode === 'ALL') return monthlyData;
+
+    if (dashFilterMode === 'YEAR') {
+      const map = {};
+      for (let m = 1; m <= 12; m++) {
+        const k = `${dashYear}-${String(m).padStart(2, '0')}`;
+        map[k] = { income: 0, expense: 0 };
+      }
+      cases.forEach((c) => {
+        [...payoutStats(c.customerPayout).payments, ...payoutStats(c.bankPayout).payments].forEach((p) => {
+          const k = toMonthKey(p.date);
+          if (map[k]) map[k].income += Number(p.amount) || 0;
+        });
+      });
+      expenses.forEach((e) => {
+        const k = toMonthKey(e.date);
+        if (map[k]) map[k].expense += Number(e.amount) || 0;
+      });
+      return Object.keys(map).sort().map((k) => ({ month: MONTH_NAMES[parseInt(k.split('-')[1], 10) - 1], Income: map[k].income, Expense: map[k].expense }));
+    }
+
+    if (dashFilterMode === 'MONTH') {
+      const daysInMonth = new Date(dashMonthYear, dashMonth, 0).getDate();
+      const map = {};
+      for (let d = 1; d <= daysInMonth; d++) {
+        const k = `${dashPeriodKey}-${String(d).padStart(2, '0')}`;
+        map[k] = { income: 0, expense: 0 };
+      }
+      cases.forEach((c) => {
+        [...payoutStats(c.customerPayout).payments, ...payoutStats(c.bankPayout).payments].forEach((p) => {
+          const k = toDateKey(p.date);
+          if (map[k]) map[k].income += Number(p.amount) || 0;
+        });
+      });
+      expenses.forEach((e) => {
+        const k = toDateKey(e.date);
+        if (map[k]) map[k].expense += Number(e.amount) || 0;
+      });
+      return Object.keys(map).sort().map((k) => ({ month: k.slice(8), Income: map[k].income, Expense: map[k].expense }));
+    }
+
+    // DATE mode
+    let income = 0, expense = 0;
+    cases.forEach((c) => {
+      [...payoutStats(c.customerPayout).payments, ...payoutStats(c.bankPayout).payments].forEach((p) => {
+        if (toDateKey(p.date) === dashDate) income += Number(p.amount) || 0;
+      });
+    });
+    expenses.forEach((e) => {
+      if (toDateKey(e.date) === dashDate) expense += Number(e.amount) || 0;
+    });
+    const dObj = new Date(dashDate + 'T00:00:00');
+    const label = isNaN(dObj.getTime()) ? dashDate : dObj.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' });
+    return [{ month: label, Income: income, Expense: expense }];
+  }, [cases, expenses, monthlyData, dashFilterMode, dashDate, dashMonth, dashMonthYear, dashPeriodKey, dashYear]);
+
+  const dashDelta = useMemo(() => {
+    if (dashFilterMode === 'ALL') return { ...momDelta, label: 'vs last month' };
+
+    let curIncome = 0, prevIncome = 0, curExpense = 0, prevExpense = 0;
+    let label = 'vs prev period';
+
+    if (dashFilterMode === 'MONTH') {
+      label = 'vs prev month';
+      const prevD = new Date(dashMonthYear, dashMonth - 2, 1);
+      const prevKey = `${prevD.getFullYear()}-${String(prevD.getMonth() + 1).padStart(2, '0')}`;
+      cases.forEach((c) => {
+        [...payoutStats(c.customerPayout).payments, ...payoutStats(c.bankPayout).payments].forEach((p) => {
+          const k = toMonthKey(p.date);
+          if (k === dashPeriodKey) curIncome += Number(p.amount) || 0;
+          if (k === prevKey) prevIncome += Number(p.amount) || 0;
+        });
+      });
+      expenses.forEach((e) => {
+        const k = toMonthKey(e.date);
+        if (k === dashPeriodKey) curExpense += Number(e.amount) || 0;
+        if (k === prevKey) prevExpense += Number(e.amount) || 0;
+      });
+    } else if (dashFilterMode === 'YEAR') {
+      label = 'vs prev year';
+      const curY = String(dashYear);
+      const prevY = String(dashYear - 1);
+      cases.forEach((c) => {
+        [...payoutStats(c.customerPayout).payments, ...payoutStats(c.bankPayout).payments].forEach((p) => {
+          const k = toYearKey(p.date);
+          if (k === curY) curIncome += Number(p.amount) || 0;
+          if (k === prevY) prevIncome += Number(p.amount) || 0;
+        });
+      });
+      expenses.forEach((e) => {
+        const k = toYearKey(e.date);
+        if (k === curY) curExpense += Number(e.amount) || 0;
+        if (k === prevY) prevExpense += Number(e.amount) || 0;
+      });
+    } else if (dashFilterMode === 'DATE') {
+      label = 'vs prev day';
+      const dObj = new Date(dashDate + 'T00:00:00');
+      dObj.setDate(dObj.getDate() - 1);
+      const prevKey = `${dObj.getFullYear()}-${String(dObj.getMonth() + 1).padStart(2, '0')}-${String(dObj.getDate()).padStart(2, '0')}`;
+      cases.forEach((c) => {
+        [...payoutStats(c.customerPayout).payments, ...payoutStats(c.bankPayout).payments].forEach((p) => {
+          const k = toDateKey(p.date);
+          if (k === dashDate) curIncome += Number(p.amount) || 0;
+          if (k === prevKey) prevIncome += Number(p.amount) || 0;
+        });
+      });
+      expenses.forEach((e) => {
+        const k = toDateKey(e.date);
+        if (k === dashDate) curExpense += Number(e.amount) || 0;
+        if (k === prevKey) prevExpense += Number(e.amount) || 0;
+      });
+    }
+
+    const pct = (cur, prev) => (prev === 0 ? null : Math.round(((cur - prev) / prev) * 100));
+    return { incomePct: pct(curIncome, prevIncome), expensePct: pct(curExpense, prevExpense), label };
+  }, [cases, expenses, momDelta, dashFilterMode, dashDate, dashMonth, dashMonthYear, dashPeriodKey, dashYear]);
+
+  const dashAttentionCases = useMemo(() => {
+    if (dashFilterMode === 'ALL') return attentionCases;
+    return attentionCases.filter((c) => matchesDashPeriod(c.createdAt));
+  }, [attentionCases, dashFilterMode, dashDate, dashPeriodKey, dashYear]);
+
+  const dashRecentActivity = useMemo(() => {
+    if (dashFilterMode === 'ALL') return recentActivity;
+    const items = [];
+    cases.forEach((c) => {
+      payoutStats(c.customerPayout).payments.forEach((p) => {
+        if (matchesDashPeriod(p.date)) items.push({ label: `Payment: ${c.caseName} (Customer)`, date: p.date, amount: Number(p.amount) || 0 });
+      });
+      payoutStats(c.bankPayout).payments.forEach((p) => {
+        if (matchesDashPeriod(p.date)) items.push({ label: `Payment: ${c.caseName} (Bank)`, date: p.date, amount: Number(p.amount) || 0 });
+      });
+    });
+    expenses.forEach((e) => {
+      if (matchesDashPeriod(e.date)) {
+        items.push({ label: `${e.type === 'OFFICE' ? 'Office' : 'Company'} exp: ${e.details}`, date: e.date, amount: -(Number(e.amount) || 0) });
+      }
+    });
+    return items.filter((i) => i.date).sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, 15);
+  }, [cases, expenses, recentActivity, dashFilterMode, dashDate, dashPeriodKey, dashYear]);
 
   const paymentCase = cases.find((c) => c.id === paymentCaseId) || null;
 
@@ -1694,7 +2031,24 @@ export default function App() {
 
         <main className="kv-content">
           {activeView === 'dashboard' && (
-            <DashboardView stats={stats} momDelta={momDelta} monthlyData={monthlyData} attentionCases={attentionCases} recentActivity={recentActivity} />
+            <DashboardView
+              stats={dashStats}
+              momDelta={dashDelta}
+              monthlyData={dashTrendData}
+              attentionCases={dashAttentionCases}
+              recentActivity={dashRecentActivity}
+              filterMode={dashFilterMode}
+              setFilterMode={setDashFilterMode}
+              filterDate={dashDate}
+              setFilterDate={setDashDate}
+              filterMonth={dashMonth}
+              setFilterMonth={setDashMonth}
+              filterMonthYear={dashMonthYear}
+              setFilterMonthYear={setDashMonthYear}
+              filterYear={dashYear}
+              setFilterYear={setDashYear}
+              availableYears={availableYears}
+            />
           )}
           {activeView === 'cases' && (
             <CasesView
